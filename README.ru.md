@@ -14,6 +14,12 @@
 
 *Работает в двух режимах: системный VPN (TUN) и локальный прокси SOCKS5 / HTTP CONNECT.*
 
+<p>
+  <a href="https://github.com/MOROZteam/TrustRoute/releases/latest/download/app-release.apk">
+    <img src="https://img.shields.io/badge/%D0%A1%D0%9A%D0%90%D0%A7%D0%90%D0%A2%D0%AC_%D0%9F%D0%9E%D0%A1%D0%9B%D0%95%D0%94%D0%9D%D0%AE%D0%AE_%D0%92%D0%95%D0%A0%D0%A1%D0%98%D0%AE-app--release.apk-2EA043?style=for-the-badge&logo=android&logoColor=white" alt="Скачать последнюю версию (app-release.apk)" height="48">
+  </a>
+</p>
+
 [Возможности](#-возможности) • [Режимы работы](#-режимы-работы) • [Маршрутизация](#-движок-маршрутизации-geoip--geosite) • [Архитектура](#-архитектура-и-производительность) • [Сборка](#-требования-и-сборка) • [Благодарности](#-разработчики-и-благодарности)
 
 </div>

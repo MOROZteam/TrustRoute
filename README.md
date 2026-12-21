@@ -14,6 +14,12 @@
 
 *Dual operating modes: system-wide VPN (TUN) and local SOCKS5 / HTTP CONNECT proxy.*
 
+<p>
+  <a href="https://github.com/MOROZteam/TrustRoute/releases/latest/download/app-release.apk">
+    <img src="https://img.shields.io/badge/DOWNLOAD_LATEST_APK-app--release.apk-2EA043?style=for-the-badge&logo=android&logoColor=white" alt="Download Latest Release (app-release.apk)" height="48">
+  </a>
+</p>
+
 [Features](#-features) • [Operating Modes](#-operating-modes) • [Architecture](#-architecture--performance) • [Project Structure](#-project-structure) • [Build](#-requirements--build) • [Credits](#-developers--credits)
 
 </div>
