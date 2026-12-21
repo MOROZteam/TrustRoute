@@ -1,0 +1,553 @@
+package com.example
+
+import com.example.vpn.PROTO_TCP
+import com.example.vpn.PROTO_UDP
+import com.example.vpn.PacketParser
+import com.example.vpn.TCP_ACK
+import com.example.vpn.TCP_SYN
+import com.example.vpn.TrustTunnelDeepLink
+import com.example.vpn.TrustTunnelProfile
+import com.example.vpn.TrustTunnelProtocolClient
+import org.junit.Assert.assertArrayEquals
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertTrue
+import kotlinx.coroutines.async
+import org.junit.Test
+import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
+import java.io.DataInputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.security.cert.CertPathValidatorException
+import java.util.Base64
+
+class TrustTunnelProtocolTest {
+
+    @Test
+    fun deepLinkRoundTripPreservesFields() {
+        val sampleCertB64 = Base64.getEncoder().encodeToString(byteArrayOf(0x30, 0x03, 0x02, 0x01, 0x05))
+        val original = TrustTunnelProfile(
+            name = "EU Frankfurt",
+            hostname = "vpn.example.org",
+            address = "203.0.113.10:8443",
+            port = 8443,
+            customSni = "cdn.example.org",
+            username = "alice",
+            password = "secret!password",
+            hasIpv6 = true,
+            skipVerification = true,
+            certificateDerBase64 = sampleCertB64
+        )
+        val uri = TrustTunnelDeepLink.encode(original)
+        assertTrue(uri.startsWith("tt://?"))
+
+        val decoded = TrustTunnelDeepLink.parse(uri).getOrThrow()
+        assertEquals(original.name, decoded.name)
+        assertEquals(original.hostname, decoded.hostname)
+        assertEquals(original.address, decoded.address)
+        assertEquals(original.port, decoded.port)
+        assertEquals(original.customSni, decoded.customSni)
+        assertEquals(original.username, decoded.username)
+        assertEquals(original.password, decoded.password)
+        assertEquals(original.hasIpv6, decoded.hasIpv6)
+        assertEquals(original.skipVerification, decoded.skipVerification)
+        assertEquals(original.certificateDerBase64, decoded.certificateDerBase64)
+    }
+
+    @Test
+    fun packetBuilderAndParserRoundTripUdpAndTcp() {
+        val src = byteArrayOf(10, 233.toByte(), 233.toByte(), 1)
+        val dst = byteArrayOf(1, 1, 1, 1)
+        val payload = "hello-trusttunnel".toByteArray()
+
+        val udpRaw = PacketParser.buildIpv4UdpPacket(src, 51234, dst, 53, payload)
+        val udpParsed = PacketParser.parseIpv4(udpRaw, udpRaw.size)!!
+        assertEquals(PROTO_UDP, udpParsed.protocol)
+        assertEquals("1.1.1.1", udpParsed.dstIpString)
+        assertEquals(53, udpParsed.dstPort)
+        assertEquals(payload.size, udpParsed.payloadLength)
+
+        val tcpRaw = PacketParser.buildIpv4TcpPacket(src, 44444, dst, 443, 100L, 200L, TCP_SYN or TCP_ACK)
+        val tcpParsed = PacketParser.parseIpv4(tcpRaw, tcpRaw.size)!!
+        assertEquals(PROTO_TCP, tcpParsed.protocol)
+        assertEquals(443, tcpParsed.dstPort)
+        assertTrue(tcpParsed.isSyn && tcpParsed.isAck)
+        assertEquals(100L, tcpParsed.tcpSeq)
+        assertEquals(200L, tcpParsed.tcpAck)
+    }
+
+    @Test
+    fun extractTlsSniReadsClientHelloServerName() {
+        val sni = "youtube.com".toByteArray(Charsets.US_ASCII)
+        // Build minimal TLS ClientHello with SNI extension
+        val serverNameExt = ByteArrayOutputStream().apply {
+            val listLen = 3 + sni.size
+            write(0x00); write(0x00) // ext type: server_name
+            write((listLen + 2) ushr 8); write((listLen + 2) and 0xFF)
+            write(listLen ushr 8); write(listLen and 0xFF)
+            write(0x00) // host_name
+            write(sni.size ushr 8); write(sni.size and 0xFF)
+            write(sni)
+        }.toByteArray()
+
+        val body = ByteArrayOutputStream().apply {
+            write(0x03); write(0x03) // TLS 1.2 legacy version
+            write(ByteArray(32)) // random
+            write(0x00) // session id len
+            write(0x00); write(0x02); write(0x13); write(0x01) // cipher suite
+            write(0x01); write(0x00) // compression
+            write(serverNameExt.size ushr 8); write(serverNameExt.size and 0xFF)
+            write(serverNameExt)
+        }.toByteArray()
+
+        val record = ByteArrayOutputStream().apply {
+            write(0x16); write(0x03); write(0x01) // Handshake record
+            val hsLen = 4 + body.size
+            write(hsLen ushr 8); write(hsLen and 0xFF)
+            write(0x01) // ClientHello
+            write((body.size ushr 16) and 0xFF)
+            write((body.size ushr 8) and 0xFF)
+            write(body.size and 0xFF)
+            write(body)
+        }.toByteArray()
+
+        assertEquals("youtube.com", PacketParser.extractTlsSni(record))
+    }
+
+    @Test
+    fun extractDnsQueryDomainParsesQuestionLabels() {
+        val dns = ByteArrayOutputStream().apply {
+            write(ByteArray(4)) // tx id + flags
+            write(0x00); write(0x01) // QDCOUNT = 1
+            write(ByteArray(6)) // AN/NS/AR counts
+            write(2); write("ya".toByteArray())
+            write(2); write("ru".toByteArray())
+            write(0)
+            write(0x00); write(0x01) // QTYPE A
+            write(0x00); write(0x01) // QCLASS IN
+        }.toByteArray()
+
+        assertEquals("ya.ru", PacketParser.extractDnsQueryDomain(dns))
+    }
+
+    @Test
+    fun udp2FrameUsesBigEndianProtocolLayout() {
+        val payload = byteArrayOf(1, 2, 3, 4)
+        val frame = TrustTunnelProtocolClient.encodeUdp2Frame(
+            srcIp = byteArrayOf(10, 0, 0, 2),
+            srcPort = 50000,
+            dstIp = byteArrayOf(8, 8, 8, 8),
+            dstPort = 53,
+            payload = payload
+        )
+        val buf = ByteBuffer.wrap(frame).order(ByteOrder.BIG_ENDIAN)
+        val bodyLen = buf.int
+        assertEquals(16 + 2 + 16 + 2 + 1 + payload.size, bodyLen)
+        assertEquals(frame.size, 4 + bodyLen)
+    }
+
+    @Test
+    fun seqCompareHandlesWrapAroundAndOrder() {
+        assertTrue(PacketParser.seqCompare(100L, 200L) < 0)
+        assertEquals(0, PacketParser.seqCompare(500L, 500L))
+        assertTrue(PacketParser.seqCompare(300L, 100L) > 0)
+        // 32-bit wraparound: 0xFFFFFFFF comes immediately before 0x00000005
+        assertTrue(PacketParser.seqCompare(0xFFFFFFFFL, 5L) < 0)
+        assertTrue(PacketParser.seqCompare(5L, 0xFFFFFFFFL) > 0)
+    }
+
+    @Test
+    fun friendlyTlsErrorExplainsCertPathValidatorFailure() {
+        val ex = javax.net.ssl.SSLHandshakeException("Chain validation failed").apply {
+            initCause(CertPathValidatorException("Trust anchor for certification path not found."))
+        }
+        val msgRu = TrustTunnelProtocolClient.friendlyTlsError(ex, russian = true)
+        assertTrue(msgRu.contains("TLS", ignoreCase = true))
+        assertTrue(msgRu.contains("сертификат", ignoreCase = true))
+
+        val msgEn = TrustTunnelProtocolClient.friendlyTlsError(ex, russian = false)
+        assertTrue(msgEn.contains("TLS", ignoreCase = true))
+        assertTrue(msgEn.contains("certificate", ignoreCase = true))
+    }
+
+    @Test
+    fun decodeUdp2FrameParsesZeroPaddedAndIpv4MappedWithoutAppName() {
+        val payload = byteArrayOf(0x01, 0x01, 0x00, 0x00)
+        val bodyLen = 16 + 2 + 16 + 2 + payload.size
+
+        // Zero-padded IPv4 src (74.125.250.129) and ::ffff:-mapped IPv4 dst (10.233.233.1)
+        val srcIp16 = ByteArray(16).apply {
+            this[12] = 74; this[13] = 125; this[14] = 250.toByte(); this[15] = 129.toByte()
+        }
+        val dstIp16 = ByteArray(16).apply {
+            this[10] = 0xFF.toByte(); this[11] = 0xFF.toByte()
+            this[12] = 10; this[13] = 233.toByte(); this[14] = 233.toByte(); this[15] = 1
+        }
+        val raw = ByteBuffer.allocate(4 + bodyLen).order(ByteOrder.BIG_ENDIAN).apply {
+            putInt(bodyLen)
+            put(srcIp16)
+            putShort(19302.toShort())
+            put(dstIp16)
+            putShort(54321.toShort())
+            put(payload)
+        }.array()
+
+        val decoded = TrustTunnelProtocolClient.decodeUdp2Frame(DataInputStream(ByteArrayInputStream(raw)))
+        assertNotNull(decoded)
+        assertArrayEquals(byteArrayOf(74, 125, 250.toByte(), 129.toByte()), decoded!!.srcIpv4)
+        assertEquals(19302, decoded.srcPort)
+        assertArrayEquals(byteArrayOf(10, 233.toByte(), 233.toByte(), 1), decoded.dstIpv4)
+        assertEquals(54321, decoded.dstPort)
+        assertArrayEquals(payload, decoded.payload)
+    }
+
+    @Test
+    fun isStunPacketDetectsRfc5389AndRejectsRandomUdp() {
+        // Minimal RFC 5389 STUN Binding Request (20 bytes, magic cookie 0x2112A442)
+        val stunReq = byteArrayOf(
+            0x00, 0x01, 0x00, 0x00,
+            0x21, 0x12, 0xA4.toByte(), 0x42,
+            1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12
+        )
+        assertTrue(PacketParser.isStunPacket(stunReq, dstPort = 40000))
+        assertTrue(PacketParser.isStunPacket(stunReq, dstPort = 3478))
+
+        val randomUdp = ByteArray(24) { 0x7A }
+        assertFalse(PacketParser.isStunPacket(randomUdp, dstPort = 443))
+
+        assertTrue(PacketParser.isPrivateIpv4(byteArrayOf(192.toByte(), 168.toByte(), 1, 1)))
+        assertTrue(PacketParser.isPrivateIpv4(byteArrayOf(10, 0, 0, 5)))
+        assertFalse(PacketParser.isPrivateIpv4(byteArrayOf(74, 125, 250.toByte(), 129.toByte())))
+    }
+
+    @Test
+    fun extractTlsClientHelloInfoDetectsEchAfterSni() {
+        val host = "tls-outer.browserleaks.com".toByteArray(Charsets.US_ASCII)
+        val sniExtBody = ByteBuffer.allocate(2 + 1 + 2 + host.size).order(ByteOrder.BIG_ENDIAN).apply {
+            putShort((1 + 2 + host.size).toShort())
+            put(0)
+            putShort(host.size.toShort())
+            put(host)
+        }.array()
+        val echExtBody = ByteArray(12) { 0x42 }
+
+        fun buildClientHello(includeEch: Boolean): ByteArray {
+            val extsSize = 4 + sniExtBody.size + if (includeEch) 4 + echExtBody.size else 0
+            val hsBodySize = 2 + 32 + 1 + 2 + 2 + 1 + 1 + 2 + extsSize
+            val recSize = 4 + hsBodySize
+            return ByteBuffer.allocate(5 + recSize).order(ByteOrder.BIG_ENDIAN).apply {
+                put(0x16); put(0x03); put(0x01); putShort(recSize.toShort())
+                put(0x01); put(0x00); putShort(hsBodySize.toShort())
+                putShort(0x0303); put(ByteArray(32))
+                put(0) // session id len
+                putShort(2); putShort(0x1301) // cipher suite
+                put(1); put(0) // compression
+                putShort(extsSize.toShort())
+                putShort(0x0000); putShort(sniExtBody.size.toShort()); put(sniExtBody)
+                if (includeEch) {
+                    putShort(0xFE0D.toShort()); putShort(echExtBody.size.toShort()); put(echExtBody)
+                }
+            }.array()
+        }
+
+        val withEch = PacketParser.extractTlsClientHelloInfo(buildClientHello(includeEch = true))
+        assertEquals("tls-outer.browserleaks.com", withEch.sni)
+        assertTrue(withEch.hasEch)
+
+        val withoutEch = PacketParser.extractTlsClientHelloInfo(buildClientHello(includeEch = false))
+        assertEquals("tls-outer.browserleaks.com", withoutEch.sni)
+        assertFalse(withoutEch.hasEch)
+    }
+
+    @Test
+    fun formatAuthorityNormalizesIpv6AndUnwrapsIpv4Mapped() {
+        assertEquals("[2606:4700:4700::1111]:443", TrustTunnelProtocolClient.formatAuthority("2606:4700:4700:0:0:0:0:1111", 443))
+        assertEquals("[2001:db8::1]:443", TrustTunnelProtocolClient.formatAuthority("[2001:db8::1]", 443))
+        assertEquals("[fe80::1]:443", TrustTunnelProtocolClient.formatAuthority("fe80::1%wlan0", 443))
+        assertEquals("192.0.2.1:443", TrustTunnelProtocolClient.formatAuthority("::ffff:192.0.2.1", 443))
+        assertEquals("192.0.2.1:443", TrustTunnelProtocolClient.formatAuthority("0:0:0:0:0:ffff:c000:0201", 443))
+        assertEquals("1.1.1.1:443", TrustTunnelProtocolClient.formatAuthority("1.1.1.1", 443))
+        assertEquals("example.com:443", TrustTunnelProtocolClient.formatAuthority("example.com", 443))
+
+        assertTrue(TrustTunnelProtocolClient.isIpv6Literal("2606:4700:4700:0:0:0:0:1111"))
+        assertTrue(TrustTunnelProtocolClient.isIpv6Literal("[2001:db8::1]"))
+        assertFalse(TrustTunnelProtocolClient.isIpv6Literal("::ffff:192.0.2.1"))
+        assertFalse(TrustTunnelProtocolClient.isIpv6Literal("1.1.1.1"))
+    }
+
+    @Test
+    fun parseHostAndPortAndProfileEffectiveHostSupportIpv6() {
+        val bracketed = TrustTunnelProfile(name = "v6", hostname = "v6.example", address = "[2001:db8::1]:8443", port = 443)
+        assertEquals("2001:db8::1", bracketed.effectiveHost)
+        assertEquals(8443, bracketed.effectivePort)
+
+        val bare = TrustTunnelProfile(name = "v6-bare", hostname = "v6.example", address = "2001:db8:0:0:0:0:0:2", port = 8443)
+        assertEquals("2001:db8::2", bare.effectiveHost)
+        assertEquals(8443, bare.effectivePort)
+
+        val v4 = TrustTunnelProfile(name = "v4", hostname = "moroz.endpoint", address = "81.5.96.8:8443", port = 443)
+        assertEquals("81.5.96.8", v4.effectiveHost)
+        assertEquals(8443, v4.effectivePort)
+    }
+
+    @Test
+    fun buildDnsEmptyResponseReturnsNoErrorNoDataForAaaa() {
+        val query = ByteArrayOutputStream().apply {
+            write(0x12); write(0x34) // tx id
+            write(0x01); write(0x00) // flags: RD=1
+            write(0x00); write(0x01) // QDCOUNT=1
+            write(ByteArray(6)) // AN/NS/AR=0
+            write(7); write("example".toByteArray(Charsets.US_ASCII))
+            write(3); write("com".toByteArray(Charsets.US_ASCII))
+            write(0)
+            write(0x00); write(28) // QTYPE = AAAA
+            write(0x00); write(1) // QCLASS = IN
+        }.toByteArray()
+
+        val resp = PacketParser.buildDnsEmptyResponse(query)!!
+        assertEquals(query.size, resp.size)
+        assertEquals(0x12, resp[0].toInt() and 0xFF)
+        assertEquals(0x34, resp[1].toInt() and 0xFF)
+        assertEquals(0x81, resp[2].toInt() and 0xFF) // QR=1, RD=1
+        assertEquals(0x80, resp[3].toInt() and 0xFF) // RA=1, RCODE=0 (NOERROR)
+        assertEquals(1, ((resp[4].toInt() and 0xFF) shl 8) or (resp[5].toInt() and 0xFF)) // QDCOUNT=1
+        assertEquals(0, ((resp[6].toInt() and 0xFF) shl 8) or (resp[7].toInt() and 0xFF)) // ANCOUNT=0
+        assertEquals(28, PacketParser.extractDnsQueryType(resp))
+    }
+
+    @Test
+    fun buildIpv6TcpRstIfSynBuildsValidSwappedRstAck() {
+        val syn = ByteArray(60)
+        syn[0] = 0x60.toByte() // IPv6
+        syn[5] = 20.toByte() // Payload len = 20
+        syn[6] = PROTO_TCP.toByte()
+        syn[7] = 64.toByte()
+        // src: fd00:233:233::1
+        syn[8] = 0xFD.toByte(); syn[11] = 0x33; syn[13] = 0x33; syn[23] = 1
+        // dst: 2606:4700:4700::1111
+        syn[24] = 0x26; syn[25] = 0x06; syn[26] = 0x47; syn[28] = 0x47; syn[38] = 0x11; syn[39] = 0x11
+        // ports 51234 -> 443
+        syn[40] = (51234 ushr 8).toByte(); syn[41] = (51234 and 0xFF).toByte()
+        syn[42] = (443 ushr 8).toByte(); syn[43] = (443 and 0xFF).toByte()
+        // seq = 100
+        syn[47] = 100
+        syn[52] = 0x50.toByte()
+        syn[53] = TCP_SYN.toByte()
+
+        val rst = PacketParser.buildIpv6TcpRstIfSyn(syn, syn.size)
+        assertNotNull(rst)
+        rst!!
+        assertEquals(60, rst.size)
+        assertEquals(6, (rst[0].toInt() ushr 4) and 0x0F)
+        assertEquals(PROTO_TCP, rst[6].toInt() and 0xFF)
+        // Swapped src/dst
+        assertArrayEquals(syn.copyOfRange(24, 40), rst.copyOfRange(8, 24))
+        assertArrayEquals(syn.copyOfRange(8, 24), rst.copyOfRange(24, 40))
+        // Ack = 101, Flags = RST|ACK (0x14)
+        assertEquals(101, rst[51].toInt() and 0xFF)
+        assertEquals(0x14, rst[53].toInt() and 0xFF)
+    }
+
+    @Test
+    fun errorsOnlyLogLevelExcludesIpv6DisabledAndBlocks() {
+        val prevSettings = com.example.vpn.VpnRuntimeBus.logSettings
+        try {
+            com.example.vpn.VpnRuntimeBus.clearLogs()
+            com.example.vpn.VpnRuntimeBus.applyLogSettings(
+                com.example.vpn.LogSettings(
+                    enabled = true,
+                    level = com.example.vpn.LogLevel.ERRORS_ONLY,
+                    logDns = true,
+                    maxEntries = 100
+                )
+            )
+            com.example.vpn.VpnRuntimeBus.addLog(
+                targetHost = "2606:4700:4700::1111",
+                dstIp = "2606:4700:4700::1111",
+                dstPort = 443,
+                protocol = com.example.engine.RouteProtocol.TCP,
+                action = com.example.engine.RouteAction.BLOCK,
+                matchedRule = "IPv6 disabled (SOCKS5)"
+            )
+            com.example.vpn.VpnRuntimeBus.addLog(
+                targetHost = "ads.example.com",
+                dstIp = "1.2.3.4",
+                dstPort = 443,
+                protocol = com.example.engine.RouteProtocol.TCP,
+                action = com.example.engine.RouteAction.BLOCK,
+                matchedRule = "Ads & Trackers"
+            )
+            assertTrue(com.example.vpn.VpnRuntimeBus.liveLogs.value.isEmpty())
+
+            com.example.vpn.VpnRuntimeBus.addLog(
+                targetHost = "example.com",
+                dstIp = "93.184.216.34",
+                dstPort = 443,
+                protocol = com.example.engine.RouteProtocol.TCP,
+                action = com.example.engine.RouteAction.BLOCK,
+                matchedRule = "ERR: connection timed out"
+            )
+            assertEquals(1, com.example.vpn.VpnRuntimeBus.liveLogs.value.size)
+            assertEquals("example.com", com.example.vpn.VpnRuntimeBus.liveLogs.value.first().targetHost)
+        } finally {
+            com.example.vpn.VpnRuntimeBus.clearLogs()
+            com.example.vpn.VpnRuntimeBus.applyLogSettings(prevSettings)
+        }
+    }
+
+    @Test
+    fun activeFlowUpdateDoesNotDeadlockBackgroundSpeedTicker() = kotlinx.coroutines.runBlocking {
+        val bus = com.example.vpn.VpnRuntimeBus
+        val prevSettings = bus.logSettings
+        val prevUiVisible = bus.isUiVisible
+        try {
+            bus.applyLogSettings(prevSettings.copy(showSpeedInNotification = true))
+            bus.setUiVisible(false)
+            bus.setScreenInteractive(true)
+            bus.resetStats()
+
+            // Idle tick clears dirty
+            bus.tickSpeedAndPublish()
+
+            // Previously setActiveTcpFlows(1) set dirty=true without signaling, permanently
+            // blocking subsequent markDirtyAndWake() calls when the app ran in background.
+            bus.setActiveTcpFlows(1)
+            val wokeAfterFlow = kotlinx.coroutines.withTimeoutOrNull(250L) {
+                bus.awaitActivity()
+                true
+            }
+            assertEquals(true, wokeAfterFlow)
+
+            // Traffic arriving after a flow change must wake the background ticker and yield >0 speed
+            bus.tickSpeedAndPublish()
+            val waiter = async {
+                kotlinx.coroutines.withTimeoutOrNull(500L) {
+                    bus.awaitActivity()
+                    true
+                }
+            }
+            kotlinx.coroutines.delay(25L)
+            bus.recordProxyTraffic(rxDelta = 4096L)
+            assertEquals(true, waiter.await())
+
+            val stats = bus.tickSpeedAndPublish()
+            assertTrue(stats.hasActiveSpeed)
+
+            // Screen off: traffic must not wake awaitWakeOnly()
+            bus.setScreenInteractive(false)
+            bus.tickSpeedAndPublish()
+            val drain = kotlinx.coroutines.withTimeoutOrNull(50L) { bus.awaitWakeOnly() }
+            assertEquals(Unit, drain) // consumes wake from setScreenInteractive(false)
+            val sleeper = async {
+                kotlinx.coroutines.withTimeoutOrNull(150L) {
+                    bus.awaitWakeOnly()
+                    true
+                }
+            }
+            kotlinx.coroutines.delay(25L)
+            bus.recordProxyTraffic(rxDelta = 2048L)
+            assertEquals(null, sleeper.await())
+        } finally {
+            bus.setScreenInteractive(true)
+            bus.setUiVisible(prevUiVisible)
+            bus.applyLogSettings(prevSettings)
+            bus.resetStats()
+        }
+    }
+
+    @Test
+    fun benchmarkIpv4DetectionAndRstStreamMessage() {
+        assertTrue(PacketParser.isBenchmarkIpv4(byteArrayOf(198.toByte(), 18, 53, 53)))
+        assertTrue(PacketParser.isBenchmarkIpv4(byteArrayOf(198.toByte(), 19, 255.toByte(), 255.toByte())))
+        assertFalse(PacketParser.isBenchmarkIpv4(byteArrayOf(198.toByte(), 17, 255.toByte(), 255.toByte())))
+        assertFalse(PacketParser.isBenchmarkIpv4(byteArrayOf(198.toByte(), 20, 0, 1)))
+        assertFalse(PacketParser.isBenchmarkIpv4(byteArrayOf(1, 1, 1, 1)))
+        assertTrue(PacketParser.isPrivateIpv4(byteArrayOf(198.toByte(), 18, 53, 53)))
+
+        assertTrue(PacketParser.isBenchmarkIpv4Host("198.18.53.53"))
+        assertTrue(PacketParser.isBenchmarkIpv4Host("198.19.0.1"))
+        assertFalse(PacketParser.isBenchmarkIpv4Host("198.17.53.53"))
+        assertFalse(PacketParser.isBenchmarkIpv4Host("198.20.53.53"))
+        assertFalse(PacketParser.isBenchmarkIpv4Host("dns.cloudflare.com"))
+
+        val rstEx = java.io.IOException("HTTP/2 RST_STREAM (code 0)")
+        val ru = TrustTunnelProtocolClient.friendlyTlsError(rstEx, russian = true)
+        val en = TrustTunnelProtocolClient.friendlyTlsError(rstEx, russian = false)
+        assertTrue(ru.contains("RST_STREAM"))
+        assertTrue(ru.contains("отклонил", ignoreCase = true))
+        assertTrue(en.contains("RST_STREAM"))
+        assertTrue(en.contains("rejected", ignoreCase = true))
+    }
+
+    @Test
+    fun backgroundLogBatchingSkipsEmissionsUntilForeground() {
+        val bus = com.example.vpn.VpnRuntimeBus
+        val prevSettings = bus.logSettings
+        val prevUiVisible = bus.isUiVisible
+        try {
+            bus.applyLogSettings(
+                com.example.vpn.LogSettings(
+                    enabled = true,
+                    level = com.example.vpn.LogLevel.ALL,
+                    logDns = true,
+                    maxEntries = 20
+                )
+            )
+            bus.clearLogs()
+            bus.setUiVisible(false)
+
+            bus.addLog(
+                targetHost = "bg-test.example",
+                dstIp = "93.184.216.34",
+                dstPort = 443,
+                protocol = com.example.engine.RouteProtocol.TCP,
+                action = com.example.engine.RouteAction.PROXY,
+                matchedRule = "Default"
+            )
+            assertTrue(bus.liveLogs.value.isEmpty())
+
+            bus.setUiVisible(true)
+            assertEquals(1, bus.liveLogs.value.size)
+            assertEquals("bg-test.example", bus.liveLogs.value.first().targetHost)
+        } finally {
+            bus.clearLogs()
+            bus.setUiVisible(prevUiVisible)
+            bus.applyLogSettings(prevSettings)
+        }
+    }
+
+    @Test
+    fun pureEmptyTcpAckAndFastParsersBehaveAccurately() {
+        val src = byteArrayOf(10, 233.toByte(), 233.toByte(), 1)
+        val dst = byteArrayOf(93.toByte(), 184.toByte(), 216.toByte(), 34)
+
+        val emptyAck = PacketParser.buildIpv4TcpPacket(src, 50000, dst, 443, 1L, 2L, TCP_ACK)
+        assertTrue(PacketParser.isPureEmptyTcpAck(emptyAck, emptyAck.size))
+
+        val synAck = PacketParser.buildIpv4TcpPacket(src, 50000, dst, 443, 1L, 2L, TCP_SYN or TCP_ACK)
+        assertFalse(PacketParser.isPureEmptyTcpAck(synAck, synAck.size))
+
+        val dataAck = PacketParser.buildIpv4TcpPacket(
+            src, 50000, dst, 443, 1L, 2L, TCP_ACK,
+            payload = byteArrayOf(0x01, 0x02, 0x03)
+        )
+        assertFalse(PacketParser.isPureEmptyTcpAck(dataAck, dataAck.size))
+
+        assertEquals(0x0AE9E901, PacketParser.ipv4BytesToInt(src))
+        assertEquals(0x5DB8D822, PacketParser.ipv4BytesToInt(dst))
+
+        // Zero-alloc IPv4 parser accepts valid dotted-quads and rejects malformed / domain strings
+        assertArrayEquals(byteArrayOf(192.toByte(), 168.toByte(), 1, 1), com.example.engine.IpParser.parseIpBytes("192.168.1.1"))
+        assertEquals(null, com.example.engine.IpParser.parseIpBytes("192.168.1.256"))
+        assertEquals(null, com.example.engine.IpParser.parseIpBytes("192.168.1"))
+        assertEquals(null, com.example.engine.IpParser.parseIpBytes("www.example.com"))
+
+        // extractTargetHost fast path returns clean inputs directly and strips URLs/ports properly
+        val cleanHost = "api.github.com"
+        assertTrue(com.example.engine.RoutingEngine.extractTargetHost(cleanHost) === cleanHost)
+        assertEquals("example.com", com.example.engine.RoutingEngine.extractTargetHost("https://example.com:8443/path?a=1"))
+    }
+}
+

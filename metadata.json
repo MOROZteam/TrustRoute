@@ -1,0 +1,8 @@
+{
+  "name": "TrustRoute",
+  "description": "Полноценный GeoIP и GeoSite движок маршрутизации для TrustTunnel: парсер protobuf .dat, radix/domain trie, правила PROXY/DIRECT/BLOCK, тестер маршрутов и экспорт конфигурации.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
