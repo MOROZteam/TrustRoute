@@ -69,6 +69,7 @@ import com.example.ui.components.AboutSheet
 import com.example.ui.components.ChangelogSheet
 import com.example.ui.components.GeneralSettingsSheet
 import com.example.ui.components.LogSettingsSheet
+import com.example.ui.components.MissingGeoAssetsDialog
 import com.example.ui.components.MoreMenuSheet
 import com.example.ui.components.ProfileEditorSheet
 import com.example.ui.components.RuleEditorSheet
@@ -182,6 +183,7 @@ private fun TrustRouteApp(
     val downloadState by vm.downloadState.collectAsStateWithLifecycle()
     val snackbarMessage by vm.snackbarMessage.collectAsStateWithLifecycle()
     val pendingDraft by vm.pendingRuleDraft.collectAsStateWithLifecycle()
+    val showMissingGeoPrompt by vm.showMissingGeoPrompt.collectAsStateWithLifecycle()
 
     var currentDest by rememberSaveable { mutableStateOf(AppDestination.VPN) }
     var editingRule by remember { mutableStateOf<RoutingRule?>(null) }
@@ -544,6 +546,15 @@ private fun TrustRouteApp(
 
         if (showAbout) {
             AboutSheet(onDismiss = { showAbout = false })
+        }
+
+        if (showMissingGeoPrompt) {
+            MissingGeoAssetsDialog(
+                initialSourceId = selectedSourceId,
+                downloadState = downloadState,
+                onDownloadBoth = vm::downloadBothGeoAssets,
+                onDismiss = vm::dismissMissingGeoPrompt
+            )
         }
     }
 }

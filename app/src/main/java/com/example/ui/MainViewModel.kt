@@ -192,6 +192,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _pendingRuleDraft = MutableStateFlow<RoutingRule?>(null)
     val pendingRuleDraft: StateFlow<RoutingRule?> = _pendingRuleDraft.asStateFlow()
 
+    private val _showMissingGeoPrompt = MutableStateFlow(false)
+    val showMissingGeoPrompt: StateFlow<Boolean> = _showMissingGeoPrompt.asStateFlow()
+
     private var rebuildJob: Job? = null
 
     @Volatile
@@ -225,6 +228,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 _geoSiteCategories.value = GeoAssetRepository.summarizeGeoSite(loadedSite)
             }
             rebuildEngine()
+
+            if (loadedIp == null &&
+                loadedSite == null &&
+                !prefs.getBoolean("hide_missing_geo_prompt", false)
+            ) {
+                _showMissingGeoPrompt.value = true
+            }
         }
 
         viewModelScope.launch {
@@ -640,6 +650,65 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val msg = err.message ?: s(R.string.msg_dl_error_generic)
                 _downloadState.value = DownloadState.Error(type, msg)
                 _snackbarMessage.value = s(R.string.msg_asset_dl_error, type.fileName, msg)
+            }
+        }
+    }
+
+    fun dismissMissingGeoPrompt(dontShowAgain: Boolean) {
+        if (dontShowAgain) {
+            prefs.edit().putBoolean("hide_missing_geo_prompt", true).apply()
+        }
+        _showMissingGeoPrompt.value = false
+    }
+
+    fun downloadBothGeoAssets(sourceId: String, dontShowAgain: Boolean = false) {
+        if (dontShowAgain) {
+            prefs.edit().putBoolean("hide_missing_geo_prompt", true).apply()
+        }
+        selectSourcePreset(sourceId)
+        val preset = GeoAssetRepository.SOURCE_PRESETS.firstOrNull { it.id == sourceId }
+            ?: GeoAssetRepository.SOURCE_PRESETS.first()
+        val label = s(preset.titleRes)
+
+        if (_downloadState.value is DownloadState.Downloading) return
+
+        viewModelScope.launch {
+            val targets = listOf(
+                GeoAssetType.GEOSITE to preset.geoSiteUrl,
+                GeoAssetType.GEOIP to preset.geoIpUrl
+            )
+            var allSucceeded = true
+            for ((type, url) in targets) {
+                _downloadState.value = DownloadState.Downloading(type, 0L, -1L, s(R.string.dl_phase_connecting))
+                val result = assetRepo.downloadAsset(type, url, label) { read, total, phase ->
+                    _downloadState.value = DownloadState.Downloading(type, read, total, phase)
+                }
+                result.onSuccess { (_, parsed) ->
+                    if (parsed is GeoIpDatabase) {
+                        _geoIpDb.value = parsed
+                        _geoIpCategories.value = withContext(Dispatchers.Default) {
+                            GeoAssetRepository.summarizeGeoIp(parsed)
+                        }
+                    } else if (parsed is GeoSiteDatabase) {
+                        _geoSiteDb.value = parsed
+                        _geoSiteCategories.value = withContext(Dispatchers.Default) {
+                            GeoAssetRepository.summarizeGeoSite(parsed)
+                        }
+                    }
+                }.onFailure { err ->
+                    allSucceeded = false
+                    val msg = err.message ?: s(R.string.msg_dl_error_generic)
+                    _downloadState.value = DownloadState.Error(type, msg)
+                    _snackbarMessage.value = s(R.string.msg_asset_dl_error, type.fileName, msg)
+                }
+                if (!allSucceeded) break
+            }
+
+            if (allSucceeded) {
+                _downloadState.value = DownloadState.Idle
+                _showMissingGeoPrompt.value = false
+                rebuildEngine()
+                _snackbarMessage.value = s(R.string.msg_geo_both_downloaded)
             }
         }
     }

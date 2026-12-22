@@ -5,6 +5,7 @@ import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -189,6 +190,7 @@ fun GitHubUpdateCard(
     ) {
         AnimatedContent(
             targetState = state,
+            contentKey = { it::class },
             label = "update_state_transition"
         ) { current ->
             when (current) {
@@ -495,11 +497,15 @@ fun GitHubUpdateCard(
                         }
                         Spacer(modifier = Modifier.height(6.dp))
                         if (current.totalBytes > 0L) {
-                            val progress = (current.bytesRead.toFloat() / current.totalBytes.toFloat())
+                            val targetProgress = (current.bytesRead.toFloat() / current.totalBytes.toFloat())
                                 .coerceIn(0f, 1f)
-                            val percent = (progress * 100f).toInt()
+                            val animatedProgress by animateFloatAsState(
+                                targetValue = targetProgress,
+                                label = "update_download_progress"
+                            )
+                            val percent = (targetProgress * 100f).toInt()
                             LinearProgressIndicator(
-                                progress = { progress },
+                                progress = { animatedProgress },
                                 modifier = Modifier.fillMaxWidth()
                             )
                             Spacer(modifier = Modifier.height(6.dp))

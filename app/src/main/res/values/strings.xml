@@ -382,4 +382,12 @@
     <string name="qr_scanner_not_found_image">No QR code found in the selected image</string>
     <string name="qr_scanner_camera_error">Could not open camera: %1$s</string>
     <string name="cd_toggle_torch">Toggle flashlight</string>
+
+    <!-- Missing GeoIP / GeoSite Prompt -->
+    <string name="missing_geo_dialog_title">Download Geo databases</string>
+    <string name="missing_geo_dialog_subtitle">geoip.dat and geosite.dat are not downloaded yet. Choose a source to enable category routing.</string>
+    <string name="missing_geo_dont_show_again">Don\'t show again</string>
+    <string name="missing_geo_later">Later</string>
+    <string name="missing_geo_download_both">Download</string>
+    <string name="msg_geo_both_downloaded">geoip.dat and geosite.dat downloaded</string>
 </resources>
