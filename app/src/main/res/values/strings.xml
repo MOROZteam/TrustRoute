@@ -368,4 +368,18 @@
     <string name="changelog_v1_item_4">Config &amp; code export (JSON, TOML, C++ core blueprint, Flutter Pigeon API)</string>
     <string name="changelog_v1_item_5">English &amp; Russian localization, OLED dark/light themes, and tt:// deep link import</string>
     <string name="changelog_v1_item_6">Automatic GitHub Releases update checker with in-app APK download, installer flow, and Changelog</string>
+
+    <!-- QR Scanner -->
+    <string name="cd_scan_qr">Scan QR code with tt:// key</string>
+    <string name="qr_scanner_title">Scan tt:// QR Code</string>
+    <string name="qr_scanner_hint">Point the camera at a TrustTunnel QR code (tt://)</string>
+    <string name="qr_scanner_permission_title">Camera permission required</string>
+    <string name="qr_scanner_permission_desc">Allow camera access to scan a tt:// QR code, or pick an image from your gallery.</string>
+    <string name="qr_scanner_grant_permission">Allow Camera</string>
+    <string name="qr_scanner_pick_image">From Image</string>
+    <string name="qr_scanner_scan_button">Scan QR</string>
+    <string name="qr_scanner_invalid_tt">QR code does not contain a tt:// link</string>
+    <string name="qr_scanner_not_found_image">No QR code found in the selected image</string>
+    <string name="qr_scanner_camera_error">Could not open camera: %1$s</string>
+    <string name="cd_toggle_torch">Toggle flashlight</string>
 </resources>

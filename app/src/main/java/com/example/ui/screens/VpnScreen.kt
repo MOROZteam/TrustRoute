@@ -1,5 +1,8 @@
 package com.example.ui.screens
 
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.PickVisualMediaRequest
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.FastOutSlowInEasing
@@ -42,7 +45,9 @@ import androidx.compose.material.icons.rounded.Hub
 import androidx.compose.material.icons.rounded.LightMode
 import androidx.compose.material.icons.rounded.Link
 import androidx.compose.material.icons.rounded.NetworkCheck
+import androidx.compose.material.icons.rounded.PhotoLibrary
 import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Shield
@@ -64,6 +69,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -73,6 +79,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalClipboardManager
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
 import androidx.compose.ui.platform.testTag
 import androidx.lifecycle.Lifecycle
@@ -93,6 +100,7 @@ import com.example.ui.components.ActionBadge
 import com.example.ui.components.ConsoleCard
 import com.example.ui.components.LanguageMenuButton
 import com.example.ui.components.MonoChip
+import com.example.ui.components.QrScannerDialog
 import com.example.ui.components.displayRuleName
 import com.example.ui.components.formatBytes
 import com.example.ui.theme.JetBrainsMonoFamily
@@ -102,12 +110,16 @@ import com.example.vpn.LiveConnectionLog
 import com.example.vpn.LocalProxyConfig
 import com.example.vpn.LogSettings
 import com.example.vpn.OperatingMode
+import com.example.vpn.QrCodeDecoder
 import com.example.vpn.TrustTunnelDeepLink
 import com.example.vpn.TrustTunnelProfile
 import com.example.vpn.VpnConnectionState
 import com.example.vpn.VpnRuntimeBus
 import com.example.vpn.VpnTrafficStats
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 @Composable
 fun VpnScreen(
@@ -139,9 +151,36 @@ fun VpnScreen(
     onNotify: (String) -> Unit
 ) {
     val routeColors = LocalRouteColors.current
+    val context = LocalContext.current
+    val scope = rememberCoroutineScope()
     val clipboard = LocalClipboardManager.current
     var showImportDialog by remember { mutableStateOf(false) }
+    var showQrScanner by remember { mutableStateOf(false) }
     var showProxySettings by remember { mutableStateOf(false) }
+
+    val qrInvalidTtMsg = stringResource(R.string.qr_scanner_invalid_tt)
+    val qrNotFoundImageMsg = stringResource(R.string.qr_scanner_not_found_image)
+    val qrImagePicker = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.PickVisualMedia()
+    ) { uri ->
+        if (uri == null) return@rememberLauncherForActivityResult
+        scope.launch {
+            val decoded = withContext(Dispatchers.Default) {
+                runCatching { QrCodeDecoder.decodeFromUri(context, uri) }.getOrNull()
+            }
+            if (decoded == null) {
+                onNotify(qrNotFoundImageMsg)
+                return@launch
+            }
+            val ttLink = QrCodeDecoder.extractTtLink(decoded)
+            if (ttLink != null) {
+                showImportDialog = false
+                onImportDeepLink(ttLink)
+            } else {
+                onNotify(qrInvalidTtMsg)
+            }
+        }
+    }
 
     val isConnected = connectionState is VpnConnectionState.Connected
     val isConnecting = connectionState is VpnConnectionState.Connecting
@@ -477,26 +516,44 @@ fun VpnScreen(
             ) {
                 Text(
                     stringResource(R.string.servers_count, profiles.size),
-                    style = MaterialTheme.typography.titleLarge
+                    style = MaterialTheme.typography.titleLarge,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.weight(1f)
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    IconButton(
+                        onClick = { showQrScanner = true },
+                        modifier = Modifier.testTag("scan_qr_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.Rounded.QrCodeScanner,
+                            contentDescription = stringResource(R.string.cd_scan_qr),
+                            tint = MaterialTheme.colorScheme.primary
+                        )
+                    }
                     OutlinedButton(
                         onClick = { showImportDialog = true },
                         shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                         modifier = Modifier.testTag("import_tt_button")
                     ) {
-                        Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(6.dp))
-                        Text("tt://")
+                        Icon(Icons.Rounded.Link, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(4.dp))
+                        Text("tt://", maxLines = 1)
                     }
                     OutlinedButton(
                         onClick = onAddProfile,
                         shape = RoundedCornerShape(10.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                         modifier = Modifier.testTag("add_profile_button")
                     ) {
-                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(18.dp))
-                        Spacer(modifier = Modifier.width(4.dp))
-                        Text(stringResource(R.string.action_add))
+                        Icon(Icons.Rounded.Add, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(modifier = Modifier.width(3.dp))
+                        Text(stringResource(R.string.action_add), maxLines = 1)
                     }
                 }
             }
@@ -688,16 +745,62 @@ fun VpnScreen(
             onDismissRequest = { showImportDialog = false },
             title = { Text(stringResource(R.string.import_tt_title)) },
             text = {
-                OutlinedTextField(
-                    value = linkText,
-                    onValueChange = { linkText = it },
-                    label = { Text(stringResource(R.string.import_tt_label)) },
-                    placeholder = { Text("tt://?...") },
-                    textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 12.sp),
-                    minLines = 3,
-                    maxLines = 5,
-                    modifier = Modifier.fillMaxWidth()
-                )
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(
+                        value = linkText,
+                        onValueChange = { linkText = it },
+                        label = { Text(stringResource(R.string.import_tt_label)) },
+                        placeholder = { Text("tt://?...") },
+                        textStyle = TextStyle(fontFamily = JetBrainsMonoFamily, fontSize = 12.sp),
+                        minLines = 3,
+                        maxLines = 5,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = {
+                                showImportDialog = false
+                                showQrScanner = true
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("dialog_scan_qr_button")
+                        ) {
+                            Icon(Icons.Rounded.QrCodeScanner, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = stringResource(R.string.qr_scanner_scan_button),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                        OutlinedButton(
+                            onClick = {
+                                qrImagePicker.launch(
+                                    PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)
+                                )
+                            },
+                            shape = RoundedCornerShape(10.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
+                            modifier = Modifier
+                                .weight(1f)
+                                .testTag("dialog_pick_qr_image_button")
+                        ) {
+                            Icon(Icons.Rounded.PhotoLibrary, contentDescription = null, modifier = Modifier.size(16.dp))
+                            Spacer(modifier = Modifier.width(6.dp))
+                            Text(
+                                text = stringResource(R.string.qr_scanner_pick_image),
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                        }
+                    }
+                }
             },
             confirmButton = {
                 TextButton(
@@ -716,6 +819,16 @@ fun VpnScreen(
                     Text(stringResource(R.string.action_cancel))
                 }
             }
+        )
+    }
+
+    if (showQrScanner) {
+        QrScannerDialog(
+            onQrScanned = { ttLink ->
+                showQrScanner = false
+                onImportDeepLink(ttLink)
+            },
+            onDismiss = { showQrScanner = false }
         )
     }
 

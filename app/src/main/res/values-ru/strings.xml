@@ -368,4 +368,18 @@
     <string name="changelog_v1_item_4">Экспорт конфигов и кода (JSON, TOML, C++ ядро, Pigeon API для Flutter)</string>
     <string name="changelog_v1_item_5">Русский и английский языки, тёмная (OLED) и светлая темы, импорт ссылок tt://</string>
     <string name="changelog_v1_item_6">Автопроверка обновлений в релизах GitHub со скачиванием и установкой APK, раздел Changelog</string>
+
+    <!-- Сканер QR-кодов -->
+    <string name="cd_scan_qr">Сканировать QR-код с tt:// ключом</string>
+    <string name="qr_scanner_title">Сканер QR-кода tt://</string>
+    <string name="qr_scanner_hint">Наведите камеру на QR-код TrustTunnel (tt://)</string>
+    <string name="qr_scanner_permission_title">Нужен доступ к камере</string>
+    <string name="qr_scanner_permission_desc">Разрешите доступ к камере для сканирования QR-кода или выберите изображение из галереи.</string>
+    <string name="qr_scanner_grant_permission">Разрешить камеру</string>
+    <string name="qr_scanner_pick_image">Из файла</string>
+    <string name="qr_scanner_scan_button">Сканировать QR</string>
+    <string name="qr_scanner_invalid_tt">В QR-коде нет ссылки tt://</string>
+    <string name="qr_scanner_not_found_image">QR-код на выбранном изображении не найден</string>
+    <string name="qr_scanner_camera_error">Не удалось открыть камеру: %1$s</string>
+    <string name="cd_toggle_torch">Включить или выключить фонарик</string>
 </resources>
