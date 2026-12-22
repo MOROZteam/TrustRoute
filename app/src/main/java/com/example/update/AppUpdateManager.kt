@@ -203,7 +203,7 @@ object AppUpdateManager {
     suspend fun downloadUpdateApk(
         context: Context,
         release: GitHubReleaseInfo,
-        onProgress: (bytesRead: Long, totalBytes: Long) -> Unit
+        onProgress: suspend (bytesRead: Long, totalBytes: Long) -> Unit
     ): Result<File> = withContext(Dispatchers.IO) {
         val lCtx = LocaleHelper.wrapContext(context)
         try {

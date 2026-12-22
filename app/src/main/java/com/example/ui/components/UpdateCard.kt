@@ -4,7 +4,6 @@ import android.content.Context
 import android.content.Intent
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.layout.Arrangement
@@ -41,6 +40,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -60,8 +60,10 @@ import com.example.ui.theme.LocalRouteColors
 import com.example.update.AppUpdateManager
 import com.example.update.AppUpdateState
 import com.example.update.GitHubReleaseInfo
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import java.io.File
 
 @Composable
@@ -74,6 +76,8 @@ fun GitHubUpdateCard(
     val scope = rememberCoroutineScope()
 
     var state by remember { mutableStateOf<AppUpdateState>(AppUpdateState.Idle) }
+    var downloadBytesRead by remember { mutableLongStateOf(0L) }
+    var downloadTotalBytes by remember { mutableLongStateOf(-1L) }
     var activeJob by remember { mutableStateOf<Job?>(null) }
     var pendingInstallFile by remember { mutableStateOf<File?>(null) }
     var pendingPermissionHint by remember { mutableStateOf(false) }
@@ -136,17 +140,20 @@ fun GitHubUpdateCard(
         activeJob?.cancel()
         pendingPermissionHint = false
         val total = release.apkAsset?.sizeBytes ?: -1L
+        downloadBytesRead = 0L
+        downloadTotalBytes = total
         state = AppUpdateState.Downloading(release = release, bytesRead = 0L, totalBytes = total)
         activeJob = scope.launch {
             val result = AppUpdateManager.downloadUpdateApk(
                 context = context,
                 release = release,
                 onProgress = { read, totalBytes ->
-                    state = AppUpdateState.Downloading(
-                        release = release,
-                        bytesRead = read,
-                        totalBytes = totalBytes
-                    )
+                    // Update separate primitive state strictly on the main thread
+                    // so the panel itself never recreates or blinks.
+                    withContext(Dispatchers.Main.immediate) {
+                        downloadBytesRead = read
+                        downloadTotalBytes = totalBytes
+                    }
                 }
             )
             result.onSuccess { file ->
@@ -188,12 +195,8 @@ fun GitHubUpdateCard(
             }
         )
     ) {
-        AnimatedContent(
-            targetState = state,
-            contentKey = { it::class },
-            label = "update_state_transition"
-        ) { current ->
-            when (current) {
+        val current = state
+        when (current) {
                 is AppUpdateState.Idle,
                 is AppUpdateState.Checking -> {
                     Row(
@@ -496,8 +499,8 @@ fun GitHubUpdateCard(
                             }
                         }
                         Spacer(modifier = Modifier.height(6.dp))
-                        if (current.totalBytes > 0L) {
-                            val targetProgress = (current.bytesRead.toFloat() / current.totalBytes.toFloat())
+                        if (downloadTotalBytes > 0L) {
+                            val targetProgress = (downloadBytesRead.toFloat() / downloadTotalBytes.toFloat())
                                 .coerceIn(0f, 1f)
                             val animatedProgress by animateFloatAsState(
                                 targetValue = targetProgress,
@@ -512,12 +515,13 @@ fun GitHubUpdateCard(
                             Text(
                                 text = stringResource(
                                     R.string.update_downloading_progress,
-                                    formatBytes(current.bytesRead),
-                                    formatBytes(current.totalBytes),
+                                    formatBytes(downloadBytesRead),
+                                    formatBytes(downloadTotalBytes),
                                     percent
                                 ),
                                 style = MaterialTheme.typography.labelSmall.copy(
-                                    fontFamily = JetBrainsMonoFamily
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontFeatureSettings = "tnum"
                                 ),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -527,10 +531,11 @@ fun GitHubUpdateCard(
                             Text(
                                 text = stringResource(
                                     R.string.update_downloading_bytes,
-                                    formatBytes(current.bytesRead)
+                                    formatBytes(downloadBytesRead)
                                 ),
                                 style = MaterialTheme.typography.labelSmall.copy(
-                                    fontFamily = JetBrainsMonoFamily
+                                    fontFamily = JetBrainsMonoFamily,
+                                    fontFeatureSettings = "tnum"
                                 ),
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -695,7 +700,6 @@ fun GitHubUpdateCard(
             }
         }
     }
-}
 
 private fun openUrl(context: Context, url: String) {
     val intent = Intent(Intent.ACTION_VIEW, url.toUri()).apply {
