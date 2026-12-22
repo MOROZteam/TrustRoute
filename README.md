@@ -20,7 +20,7 @@
   </a>
 </p>
 
-[Features](#-features) • [Operating Modes](#-operating-modes) • [Architecture](#-architecture--performance) • [Project Structure](#-project-structure) • [Build](#-requirements--build) • [Credits](#-developers--credits)
+[Screenshots](#-screenshots) • [Features](#-features) • [Operating Modes](#-operating-modes) • [Architecture](#-architecture--performance) • [Project Structure](#-project-structure) • [Build](#-requirements--build) • [Credits](#-developers--credits)
 
 </div>
 
@@ -31,6 +31,18 @@
 **TrustRoute** is a modern Android application built by **MOROZ team** that combines the encrypted **TrustTunnel** transport protocol (HTTP/2 `h2` and HTTP/1.1 `CONNECT` with `_udp2` UDP multiplexing) with a fast, pure-Kotlin **GeoIP / GeoSite** routing engine (Xray/V2Ray `.dat` format).
 
 Built entirely with **Kotlin** and **Jetpack Compose (Material 3)**, TrustRoute supports **English and Russian**, light and dark (OLED-friendly) themes, and is tuned for snappy web browsing with minimal background battery usage.
+
+---
+
+## 📱 Screenshots
+
+<div align="center">
+
+| VPN Mode | Local Proxy Mode | GeoIP / GeoSite Assets | Routing Rules |
+| :---: | :---: | :---: | :---: |
+| <img src="public/assets/aistudio/screenshot_1_78e5ef68.png" alt="VPN Mode" width="200"> | <img src="public/assets/aistudio/screenshot_2_eef2593c.png" alt="Local Proxy Mode" width="200"> | <img src="public/assets/aistudio/screenshot_3_34edf924.png" alt="GeoIP / GeoSite Assets" width="200"> | <img src="public/assets/aistudio/screenshot_4_ecec669d.png" alt="Routing Rules" width="200"> |
+
+</div>
 
 ---
 
