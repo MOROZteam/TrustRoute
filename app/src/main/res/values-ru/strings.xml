@@ -303,7 +303,7 @@
     <string name="more_about_title">О приложении</string>
     <string name="more_about_subtitle">Разработчики, репозиторий протокола и лицензия</string>
     <string name="about_title">О приложении TrustRoute</string>
-    <string name="about_version">Версия %1$s</string>
+    <string name="about_version">Версия v%1$s</string>
     <string name="about_section_app_dev">Разработчик приложения</string>
     <string name="about_app_dev_name">MOROZ team</string>
     <string name="about_app_dev_url">https://github.com/MOROZteam</string>

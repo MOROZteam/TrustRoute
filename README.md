@@ -51,7 +51,7 @@ Built entirely with **Kotlin** and **Jetpack Compose (Material 3)**, TrustRoute 
 ### 🌐 TrustTunnel VPN & Proxy Client
 - **HTTP/2 (`h2`) and HTTP/1.1 `CONNECT`** with automatic ALPN negotiation.
 - **UDP multiplexing (`_udp2`)** for WebRTC, DNS, and general UDP traffic with gentle backoff on transient network drops.
-- **`tt://` deep link support** — import server profiles via URI links, clipboard paste, or share/copy from any saved profile.
+- **`tt://` deep link & QR code support** — import server profiles via URI links, clipboard paste, **offline QR code scanning** (CameraX with flashlight toggle and dark-mode QR support), or picking a QR image from the gallery (Photo Picker), plus share/copy from any saved profile.
 - **Flexible server profile settings:**
   - custom `SNI` and direct `IP:port` override (bypassing DNS);
   - `Basic Auth` credentials with built-in connection probe (latency & auth check);
@@ -186,8 +186,9 @@ cd TrustRoute
 | `FOREGROUND_SERVICE` / `FOREGROUND_SERVICE_SPECIAL_USE` | Keep VPN and local proxy services reliable in the background |
 | `POST_NOTIFICATIONS` | Display connection status and live speed notification |
 | `BIND_VPN_SERVICE` | System binding for `TrustTunnelVpnService` |
+| `CAMERA` | Optional — scan `tt://` QR codes to add server profiles (`camera` hardware not required) |
 
-TrustRoute does **not** request broad storage/media permissions — `.dat` imports use the zero-permission Android system file picker.
+TrustRoute does **not** request broad storage/media permissions — `.dat` and QR image imports use the zero-permission Android system file/photo pickers.
 
 ---
 
@@ -197,6 +198,7 @@ TrustRoute does **not** request broad storage/media permissions — `.dat` impor
 - **UI:** Jetpack Compose (BOM `2026.06.01`), Material Design 3
 - **Persistence:** Room `2.7.0` (KSP `2.3.14`)
 - **Networking:** OkHttp `4.10.0` (for `.dat` downloads), custom HTTP/2 `h2` / HTTP/1.1 `CONNECT` / `_udp2` implementations
+- **QR Scanning:** CameraX `1.5.0`, ZXing Core `3.5.4` (100% offline, no Play Services required)
 - **Testing:** JUnit 4, Robolectric `4.16.1`, Compose UI Test, Coroutines Test
 
 ---
