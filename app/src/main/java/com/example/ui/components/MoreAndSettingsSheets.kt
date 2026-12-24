@@ -476,11 +476,13 @@ fun GeneralSettingsSheet(
     appLanguage: AppLanguage,
     darkTheme: Boolean,
     autoCheckUpdates: Boolean,
+    autoUpdateGeoAssets: Boolean,
     onDisableIpv6Change: (Boolean) -> Unit,
     onOperatingModeChange: (OperatingMode) -> Unit,
     onSelectLanguage: (AppLanguage) -> Unit,
     onToggleTheme: () -> Unit,
     onAutoCheckUpdatesChange: (Boolean) -> Unit,
+    onAutoUpdateGeoAssetsChange: (Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -676,6 +678,30 @@ fun GeneralSettingsSheet(
                     checked = autoCheckUpdates,
                     onCheckedChange = onAutoCheckUpdatesChange,
                     modifier = Modifier.testTag("settings_auto_update_switch")
+                )
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.geo_auto_update_title),
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    Text(
+                        text = stringResource(R.string.geo_auto_update_subtitle),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = autoUpdateGeoAssets,
+                    onCheckedChange = onAutoUpdateGeoAssetsChange,
+                    modifier = Modifier.testTag("settings_geo_auto_update_switch")
                 )
             }
 

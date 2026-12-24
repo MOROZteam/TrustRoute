@@ -179,6 +179,9 @@ interface GeoAssetMetaDao {
     @Query("SELECT * FROM geo_assets_meta")
     fun observeAll(): Flow<List<GeoAssetMetaEntity>>
 
+    @Query("SELECT * FROM geo_assets_meta")
+    suspend fun getAll(): List<GeoAssetMetaEntity>
+
     @Insert(onConflict = OnConflictStrategy.REPLACE)
     suspend fun upsert(meta: GeoAssetMetaEntity)
 

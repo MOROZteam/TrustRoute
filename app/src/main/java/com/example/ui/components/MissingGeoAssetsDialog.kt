@@ -53,19 +53,21 @@ import com.example.ui.theme.LocalRouteColors
 @Composable
 fun MissingGeoAssetsDialog(
     initialSourceId: String,
+    initialAutoUpdate: Boolean,
     downloadState: DownloadState,
-    onDownloadBoth: (sourceId: String, dontShowAgain: Boolean) -> Unit,
-    onDismiss: (dontShowAgain: Boolean) -> Unit
+    onDownloadBoth: (sourceId: String, dontShowAgain: Boolean, enableAutoUpdate: Boolean) -> Unit,
+    onDismiss: (dontShowAgain: Boolean, enableAutoUpdate: Boolean) -> Unit
 ) {
     val routeColors = LocalRouteColors.current
     var selectedSourceId by remember(initialSourceId) { mutableStateOf(initialSourceId) }
+    var enableAutoUpdate by remember(initialAutoUpdate) { mutableStateOf(initialAutoUpdate) }
     var dontShowAgain by remember { mutableStateOf(false) }
 
     val isDownloading = downloadState is DownloadState.Downloading
 
     Dialog(
         onDismissRequest = {
-            if (!isDownloading) onDismiss(dontShowAgain)
+            if (!isDownloading) onDismiss(dontShowAgain, enableAutoUpdate)
         },
         properties = DialogProperties(
             dismissOnBackPress = !isDownloading,
@@ -277,6 +279,32 @@ fun MissingGeoAssetsDialog(
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(10.dp))
                         .clickable(enabled = !isDownloading) {
+                            enableAutoUpdate = !enableAutoUpdate
+                        }
+                        .padding(vertical = 2.dp)
+                        .testTag("missing_geo_auto_update_checkbox"),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Checkbox(
+                        checked = enableAutoUpdate,
+                        onCheckedChange = if (isDownloading) null else {
+                            { enableAutoUpdate = it }
+                        },
+                        enabled = !isDownloading
+                    )
+                    Spacer(modifier = Modifier.width(4.dp))
+                    Text(
+                        text = stringResource(R.string.geo_auto_update_dialog_option),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                }
+
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(10.dp))
+                        .clickable(enabled = !isDownloading) {
                             dontShowAgain = !dontShowAgain
                         }
                         .padding(vertical = 2.dp)
@@ -306,14 +334,14 @@ fun MissingGeoAssetsDialog(
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     TextButton(
-                        onClick = { onDismiss(dontShowAgain) },
+                        onClick = { onDismiss(dontShowAgain, enableAutoUpdate) },
                         enabled = !isDownloading,
                         modifier = Modifier.testTag("missing_geo_later_button")
                     ) {
                         Text(text = stringResource(R.string.missing_geo_later))
                     }
                     Button(
-                        onClick = { onDownloadBoth(selectedSourceId, dontShowAgain) },
+                        onClick = { onDownloadBoth(selectedSourceId, dontShowAgain, enableAutoUpdate) },
                         enabled = !isDownloading,
                         shape = RoundedCornerShape(12.dp),
                         modifier = Modifier

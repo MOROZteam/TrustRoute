@@ -397,4 +397,9 @@
     <string name="missing_geo_later">Later</string>
     <string name="missing_geo_download_both">Download</string>
     <string name="msg_geo_both_downloaded">geoip.dat and geosite.dat downloaded</string>
+    <string name="geo_auto_update_title">Auto-update Geo databases</string>
+    <string name="geo_auto_update_subtitle">Refresh geoip.dat and geosite.dat every 24 hours</string>
+    <string name="geo_auto_update_dialog_option">Enable daily auto-update (every 24h)</string>
+    <string name="geo_auto_update_assets_subtitle">Updates downloaded databases automatically in the background</string>
+    <string name="msg_geo_auto_updated">Geo databases updated automatically</string>
 </resources>

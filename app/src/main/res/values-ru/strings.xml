@@ -397,4 +397,9 @@
     <string name="missing_geo_later">Позже</string>
     <string name="missing_geo_download_both">Скачать</string>
     <string name="msg_geo_both_downloaded">Базы geoip.dat и geosite.dat загружены</string>
+    <string name="geo_auto_update_title">Автообновление баз Geo</string>
+    <string name="geo_auto_update_subtitle">Обновлять geoip.dat и geosite.dat каждые сутки</string>
+    <string name="geo_auto_update_dialog_option">Включить автообновление каждые сутки</string>
+    <string name="geo_auto_update_assets_subtitle">Автоматически обновляет загруженные базы в фоне</string>
+    <string name="msg_geo_auto_updated">Базы Geo обновлены автоматически</string>
 </resources>

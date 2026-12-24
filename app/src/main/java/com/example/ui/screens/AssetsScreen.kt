@@ -34,6 +34,7 @@ import androidx.compose.material.icons.rounded.Storage
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
@@ -41,6 +42,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -84,6 +86,8 @@ fun AssetsScreen(
     geoSiteCategories: List<GeoCategorySummary>,
     selectedSourceId: String,
     downloadState: DownloadState,
+    autoUpdateGeoAssets: Boolean,
+    onAutoUpdateGeoAssetsChange: (Boolean) -> Unit,
     onSelectSource: (String) -> Unit,
     onDownload: (GeoAssetType, String?) -> Unit,
     onImportLocal: (GeoAssetType, Uri, String) -> Unit,
@@ -181,6 +185,32 @@ fun AssetsScreen(
                             text = stringResource(activePreset.descRes),
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(modifier = Modifier.height(10.dp))
+                    HorizontalDivider(color = LocalRouteColors.current.borderSubtle.copy(alpha = 0.5f))
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                text = stringResource(R.string.geo_auto_update_title),
+                                style = MaterialTheme.typography.titleSmall
+                            )
+                            Text(
+                                text = stringResource(R.string.geo_auto_update_assets_subtitle),
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Switch(
+                            checked = autoUpdateGeoAssets,
+                            onCheckedChange = onAutoUpdateGeoAssetsChange,
+                            modifier = Modifier.testTag("assets_geo_auto_update_switch")
                         )
                     }
                 }

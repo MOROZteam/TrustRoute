@@ -13,6 +13,8 @@ import com.example.data.DownloadState
 import com.example.data.GeoAssetMetaEntity
 import com.example.data.GeoAssetRepository
 import com.example.data.GeoAssetType
+import com.example.data.GeoAssetsAutoUpdater
+import com.example.data.GeoAssetsUpdateScheduler
 import com.example.data.PresetRules
 import com.example.data.QueryHistoryEntity
 import com.example.data.RulePreset
@@ -199,6 +201,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _showMissingGeoPrompt = MutableStateFlow(false)
     val showMissingGeoPrompt: StateFlow<Boolean> = _showMissingGeoPrompt.asStateFlow()
 
+    private val _autoUpdateGeoAssets = MutableStateFlow(
+        prefs.getBoolean(GeoAssetsAutoUpdater.PREF_AUTO_UPDATE_GEO, false)
+    )
+    val autoUpdateGeoAssets: StateFlow<Boolean> = _autoUpdateGeoAssets.asStateFlow()
+
     private val _autoCheckUpdates = MutableStateFlow(prefs.getBoolean("auto_check_updates", true))
     val autoCheckUpdates: StateFlow<Boolean> = _autoCheckUpdates.asStateFlow()
 
@@ -260,6 +267,26 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 !prefs.getBoolean("hide_missing_geo_prompt", false)
             ) {
                 _showMissingGeoPrompt.value = true
+            }
+
+            GeoAssetsUpdateScheduler.syncSchedule(getApplication(), _autoUpdateGeoAssets.value)
+            if (_autoUpdateGeoAssets.value && (loadedIp != null || loadedSite != null)) {
+                GeoAssetsAutoUpdater.updateDueAssets(getApplication())
+            }
+        }
+
+        viewModelScope.launch {
+            GeoAssetsAutoUpdater.updatedEvents.collect {
+                val refreshedIp = assetRepo.loadGeoIpFromDisk()
+                val refreshedSite = assetRepo.loadGeoSiteFromDisk()
+                _geoIpDb.value = refreshedIp
+                _geoSiteDb.value = refreshedSite
+                withContext(Dispatchers.Default) {
+                    _geoIpCategories.value = GeoAssetRepository.summarizeGeoIp(refreshedIp)
+                    _geoSiteCategories.value = GeoAssetRepository.summarizeGeoSite(refreshedSite)
+                }
+                rebuildEngine()
+                _snackbarMessage.value = s(R.string.msg_geo_auto_updated)
             }
         }
 
@@ -684,16 +711,47 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
-    fun dismissMissingGeoPrompt(dontShowAgain: Boolean) {
+    fun setAutoUpdateGeoAssets(enabled: Boolean) {
+        _autoUpdateGeoAssets.value = enabled
+        prefs.edit().putBoolean(GeoAssetsAutoUpdater.PREF_AUTO_UPDATE_GEO, enabled).apply()
+        GeoAssetsUpdateScheduler.syncSchedule(getApplication(), enabled)
+        if (enabled) {
+            checkGeoAutoUpdateIfDue()
+        }
+    }
+
+    fun checkGeoAutoUpdateIfDue() {
+        if (!_autoUpdateGeoAssets.value) return
+        if (_downloadState.value is DownloadState.Downloading) return
+        viewModelScope.launch {
+            GeoAssetsAutoUpdater.updateDueAssets(getApplication())
+        }
+    }
+
+    fun dismissMissingGeoPrompt(dontShowAgain: Boolean, enableAutoUpdate: Boolean = false) {
         if (dontShowAgain) {
             prefs.edit().putBoolean("hide_missing_geo_prompt", true).apply()
+        }
+        if (enableAutoUpdate != _autoUpdateGeoAssets.value) {
+            _autoUpdateGeoAssets.value = enableAutoUpdate
+            prefs.edit().putBoolean(GeoAssetsAutoUpdater.PREF_AUTO_UPDATE_GEO, enableAutoUpdate).apply()
+            GeoAssetsUpdateScheduler.syncSchedule(getApplication(), enableAutoUpdate)
         }
         _showMissingGeoPrompt.value = false
     }
 
-    fun downloadBothGeoAssets(sourceId: String, dontShowAgain: Boolean = false) {
+    fun downloadBothGeoAssets(
+        sourceId: String,
+        dontShowAgain: Boolean = false,
+        enableAutoUpdate: Boolean = false
+    ) {
         if (dontShowAgain) {
             prefs.edit().putBoolean("hide_missing_geo_prompt", true).apply()
+        }
+        if (enableAutoUpdate != _autoUpdateGeoAssets.value) {
+            _autoUpdateGeoAssets.value = enableAutoUpdate
+            prefs.edit().putBoolean(GeoAssetsAutoUpdater.PREF_AUTO_UPDATE_GEO, enableAutoUpdate).apply()
+            GeoAssetsUpdateScheduler.syncSchedule(getApplication(), enableAutoUpdate)
         }
         selectSourcePreset(sourceId)
         val preset = GeoAssetRepository.SOURCE_PRESETS.firstOrNull { it.id == sourceId }

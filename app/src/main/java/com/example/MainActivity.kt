@@ -133,6 +133,7 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         VpnRuntimeBus.setUiVisible(true)
+        vm.checkGeoAutoUpdateIfDue()
     }
 
     override fun onStop() {
@@ -187,6 +188,7 @@ private fun TrustRouteApp(
     val snackbarMessage by vm.snackbarMessage.collectAsStateWithLifecycle()
     val pendingDraft by vm.pendingRuleDraft.collectAsStateWithLifecycle()
     val showMissingGeoPrompt by vm.showMissingGeoPrompt.collectAsStateWithLifecycle()
+    val autoUpdateGeoAssets by vm.autoUpdateGeoAssets.collectAsStateWithLifecycle()
     val autoCheckUpdates by vm.autoCheckUpdates.collectAsStateWithLifecycle()
     val updateState by vm.updateState.collectAsStateWithLifecycle()
     val updateDownloadBytesRead by vm.updateDownloadBytesRead.collectAsStateWithLifecycle()
@@ -516,6 +518,8 @@ private fun TrustRouteApp(
                             geoSiteCategories = geoSiteCategories,
                             selectedSourceId = selectedSourceId,
                             downloadState = downloadState,
+                            autoUpdateGeoAssets = autoUpdateGeoAssets,
+                            onAutoUpdateGeoAssetsChange = vm::setAutoUpdateGeoAssets,
                             onSelectSource = vm::selectSourcePreset,
                             onDownload = vm::downloadGeoAsset,
                             onImportLocal = vm::importGeoAsset,
@@ -586,11 +590,13 @@ private fun TrustRouteApp(
                 appLanguage = appLanguage,
                 darkTheme = darkTheme,
                 autoCheckUpdates = autoCheckUpdates,
+                autoUpdateGeoAssets = autoUpdateGeoAssets,
                 onDisableIpv6Change = vm::setDisableIpv6,
                 onOperatingModeChange = vm::setOperatingMode,
                 onSelectLanguage = vm::setAppLanguage,
                 onToggleTheme = vm::toggleTheme,
                 onAutoCheckUpdatesChange = vm::setAutoCheckUpdates,
+                onAutoUpdateGeoAssetsChange = vm::setAutoUpdateGeoAssets,
                 onDismiss = { showGeneralSettings = false }
             )
         }
@@ -630,6 +636,7 @@ private fun TrustRouteApp(
         if (showMissingGeoPrompt) {
             MissingGeoAssetsDialog(
                 initialSourceId = selectedSourceId,
+                initialAutoUpdate = autoUpdateGeoAssets,
                 downloadState = downloadState,
                 onDownloadBoth = vm::downloadBothGeoAssets,
                 onDismiss = vm::dismissMissingGeoPrompt
