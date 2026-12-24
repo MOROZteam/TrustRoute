@@ -1217,7 +1217,7 @@ object TrustTunnelProtocolClient {
     private const val UDP2_INCOMING_HEADER_LEN = 16 + 2 + 16 + 2 // 36 bytes
     private const val UDP2_MAX_FRAME_BODY = 65_600
 
-    const val DEFAULT_STREAM_READ_TIMEOUT_MS = 45_000
+    const val DEFAULT_STREAM_READ_TIMEOUT_MS = 300_000
     private const val HANDSHAKE_READ_TIMEOUT_MS = 10_000
     private const val DNS_READ_TIMEOUT_MS = 5_000
 

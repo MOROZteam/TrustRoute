@@ -853,7 +853,9 @@ internal class Http2MultiplexedConnection(
                         }
                         if (isClosed) throw IOException("HTTP/2 stream closed")
                         streamError?.let { throw if (it is IOException) it else IOException(it) }
+                        if (remoteEnded) throw IOException("HTTP/2 stream ended by peer")
                         chunk = minOf(remaining, peerMaxFrameSize, connSendWindow, sendWindow)
+                        if (chunk <= 0) throw IOException("HTTP/2 send window unavailable")
                         connSendWindow -= chunk
                         sendWindow -= chunk
                     }

@@ -392,6 +392,118 @@ object PacketParser {
         return totalLen
     }
 
+    /**
+     * Zero-allocation IPv4 TCP SYN+ACK writer with MSS option (24-byte TCP header, 44-byte total).
+     * Advertising MSS (e.g. 1360 for 1400 MTU) prevents clients from falling back to tiny 536-byte
+     * segments, cutting upload packet/syscall overhead by ~2.5x.
+     */
+    fun writeIpv4TcpSynAckWithMssInto(
+        out: ByteArray,
+        srcIp: ByteArray,
+        srcPort: Int,
+        dstIp: ByteArray,
+        dstPort: Int,
+        seq: Long,
+        ack: Long,
+        windowSize: Int = 65535,
+        mss: Int = 1360
+    ): Int {
+        val tcpLen = 24
+        val totalLen = 20 + tcpLen
+        val win = windowSize.coerceIn(0, 65535)
+        val clampedMss = mss.coerceIn(536, 1460)
+
+        // IPv4 header
+        out[0] = 0x45.toByte()
+        out[1] = 0
+        out[2] = ((totalLen ushr 8) and 0xFF).toByte()
+        out[3] = (totalLen and 0xFF).toByte()
+        out[4] = 0; out[5] = 0
+        out[6] = 0x40.toByte()
+        out[7] = 0
+        out[8] = 64.toByte()
+        out[9] = PROTO_TCP.toByte()
+        out[10] = 0; out[11] = 0
+        System.arraycopy(srcIp, 0, out, 12, 4)
+        System.arraycopy(dstIp, 0, out, 16, 4)
+
+        // TCP header (20 bytes) + MSS option (4 bytes: Kind=2, Len=4, MSS)
+        out[20] = ((srcPort ushr 8) and 0xFF).toByte()
+        out[21] = (srcPort and 0xFF).toByte()
+        out[22] = ((dstPort ushr 8) and 0xFF).toByte()
+        out[23] = (dstPort and 0xFF).toByte()
+        out[24] = ((seq ushr 24) and 0xFF).toByte()
+        out[25] = ((seq ushr 16) and 0xFF).toByte()
+        out[26] = ((seq ushr 8) and 0xFF).toByte()
+        out[27] = (seq and 0xFF).toByte()
+        out[28] = ((ack ushr 24) and 0xFF).toByte()
+        out[29] = ((ack ushr 16) and 0xFF).toByte()
+        out[30] = ((ack ushr 8) and 0xFF).toByte()
+        out[31] = (ack and 0xFF).toByte()
+        out[32] = 0x60.toByte() // data offset = 6 (24 bytes)
+        out[33] = (TCP_SYN or TCP_ACK).toByte()
+        out[34] = ((win ushr 8) and 0xFF).toByte()
+        out[35] = (win and 0xFF).toByte()
+        out[36] = 0; out[37] = 0
+        out[38] = 0; out[39] = 0
+        out[40] = 0x02 // TCP Option: Maximum Segment Size
+        out[41] = 0x04 // Length: 4
+        out[42] = ((clampedMss ushr 8) and 0xFF).toByte()
+        out[43] = (clampedMss and 0xFF).toByte()
+
+        val ipChecksum = internetChecksum(out, 0, 20)
+        out[10] = ((ipChecksum ushr 8) and 0xFF).toByte()
+        out[11] = (ipChecksum and 0xFF).toByte()
+
+        val tcpChecksum = transportChecksum(srcIp, dstIp, PROTO_TCP, out, 20, tcpLen)
+        out[36] = ((tcpChecksum ushr 8) and 0xFF).toByte()
+        out[37] = (tcpChecksum and 0xFF).toByte()
+
+        return totalLen
+    }
+
+    /**
+     * Zero-alloc check for IPv4 multicast (224.0.0.0/4), limited broadcast (255.255.255.255),
+     * or unspecified (0.0.0.0/8) destinations that should never open proxy/direct UDP sockets.
+     */
+    fun isMulticastOrBroadcastIpv4(ipInt: Int): Boolean {
+        val first = (ipInt ushr 24) and 0xFF
+        return first == 0 || first >= 224
+    }
+
+    /**
+     * Builds a stateless RFC 793 §3.4 TCP RST (or RST+ACK) packet for an orphan non-SYN, non-RST
+     * IPv4 TCP segment belonging to a closed or pre-VPN connection. Stops Android kernel retry storms.
+     */
+    fun buildIpv4TcpRstForOrphan(orig: ByteArray, pkt: MutableIpv4Packet): ByteArray? {
+        if (pkt.protocol != PROTO_TCP || pkt.isRst || (pkt.isSyn && !pkt.isAck)) return null
+        val srcIp = pkt.copyDstIp(orig) // swapped: remote -> local
+        val dstIp = pkt.copySrcIp(orig)
+        val seq: Long
+        val ack: Long
+        val flags: Int
+        if (pkt.isAck) {
+            seq = pkt.tcpAck and 0xFFFFFFFFL
+            ack = 0L
+            flags = TCP_RST
+        } else {
+            seq = 0L
+            val segLen = pkt.payloadLength.toLong() + (if (pkt.isSyn) 1L else 0L) + (if (pkt.isFin) 1L else 0L)
+            ack = (pkt.tcpSeq + segLen) and 0xFFFFFFFFL
+            flags = TCP_RST or TCP_ACK
+        }
+        return buildIpv4TcpPacket(
+            srcIp = srcIp,
+            srcPort = pkt.dstPort,
+            dstIp = dstIp,
+            dstPort = pkt.srcPort,
+            seq = seq,
+            ack = ack,
+            flags = flags,
+            windowSize = 0
+        )
+    }
+
     data class TlsClientHelloInfo(
         val sni: String?,
         val hasEch: Boolean
@@ -769,6 +881,79 @@ object PacketParser {
     }
 
     /**
+     * Builds a stateless RFC 793 §3.4 IPv6 TCP RST (or RST+ACK) packet for an orphan non-SYN, non-RST
+     * IPv6 TCP segment entering the IPv4-only VPN TUN (e.g. pre-existing connections after VPN start).
+     */
+    fun buildIpv6TcpRstForOrphan(buf: ByteArray, length: Int): ByteArray? {
+        if (length < 60) return null
+        val version = (buf[0].toInt() ushr 4) and 0x0F
+        if (version != 6) return null
+        if ((buf[6].toInt() and 0xFF) != PROTO_TCP) return null
+        val payloadLen = readU16(buf, 4)
+        if (payloadLen < 20 || 40 + payloadLen > length) return null
+
+        val dataOffset = ((buf[40 + 12].toInt() ushr 4) and 0x0F) * 4
+        if (dataOffset < 20 || dataOffset > payloadLen) return null
+        val flags = buf[40 + 13].toInt() and 0x3F
+        if ((flags and TCP_RST) != 0) return null
+        val isSyn = (flags and TCP_SYN) != 0
+        val isAck = (flags and TCP_ACK) != 0
+        val isFin = (flags and TCP_FIN) != 0
+        if (isSyn && !isAck) return null // handled by buildIpv6TcpRstIfSyn
+
+        val origSrcIp = buf.copyOfRange(8, 24)
+        val origDstIp = buf.copyOfRange(24, 40)
+        val origSrcPort = readU16(buf, 40)
+        val origDstPort = readU16(buf, 42)
+        val clientSeq = readU32(buf, 44)
+        val clientAck = readU32(buf, 48)
+        val tcpDataLen = (payloadLen - dataOffset).coerceAtLeast(0)
+
+        val rstSeq: Long
+        val rstAck: Long
+        val rstFlags: Int
+        if (isAck) {
+            rstSeq = clientAck and 0xFFFFFFFFL
+            rstAck = 0L
+            rstFlags = TCP_RST
+        } else {
+            rstSeq = 0L
+            val segLen = tcpDataLen.toLong() + (if (isSyn) 1L else 0L) + (if (isFin) 1L else 0L)
+            rstAck = (clientSeq + segLen) and 0xFFFFFFFFL
+            rstFlags = TCP_RST or TCP_ACK
+        }
+
+        val out = ByteArray(60)
+        out[0] = 0x60.toByte()
+        out[4] = 0x00
+        out[5] = 20.toByte()
+        out[6] = PROTO_TCP.toByte()
+        out[7] = 64.toByte()
+        System.arraycopy(origDstIp, 0, out, 8, 16)
+        System.arraycopy(origSrcIp, 0, out, 24, 16)
+
+        out[40] = ((origDstPort ushr 8) and 0xFF).toByte()
+        out[41] = (origDstPort and 0xFF).toByte()
+        out[42] = ((origSrcPort ushr 8) and 0xFF).toByte()
+        out[43] = (origSrcPort and 0xFF).toByte()
+        out[44] = ((rstSeq ushr 24) and 0xFF).toByte()
+        out[45] = ((rstSeq ushr 16) and 0xFF).toByte()
+        out[46] = ((rstSeq ushr 8) and 0xFF).toByte()
+        out[47] = (rstSeq and 0xFF).toByte()
+        out[48] = ((rstAck ushr 24) and 0xFF).toByte()
+        out[49] = ((rstAck ushr 16) and 0xFF).toByte()
+        out[50] = ((rstAck ushr 8) and 0xFF).toByte()
+        out[51] = (rstAck and 0xFF).toByte()
+        out[52] = 0x50.toByte()
+        out[53] = rstFlags.toByte()
+
+        val checksum = ipv6TransportChecksum(origDstIp, origSrcIp, PROTO_TCP, out, 40, 20)
+        out[56] = ((checksum ushr 8) and 0xFF).toByte()
+        out[57] = (checksum and 0xFF).toByte()
+        return out
+    }
+
+    /**
      * Builds a stateless ICMPv6 Destination Unreachable / Port Unreachable (Type 1, Code 4, RFC 4443)
      * packet when IPv6 UDP enters the IPv4-only VPN TUN. Stops dual-stack apps from hammering the
      * TUN with IPv6 QUIC/STUN retries while keeping ::/0 captured against WebRTC leaks.
@@ -779,8 +964,10 @@ object PacketParser {
         if (version != 6) return null
         val nextHeader = orig[6].toInt() and 0xFF
         if (nextHeader != PROTO_UDP) return null
-        // Never reply to multicast (ff00::/8) or unspecified (::) destinations
-        if ((orig[24].toInt() and 0xFF) == 0xFF) return null
+        // Never reply to multicast (ff00::/8), link-local (fe80::/10), or unspecified (::) destinations
+        val b0 = orig[24].toInt() and 0xFF
+        val b1 = orig[25].toInt() and 0xFF
+        if (b0 == 0xFF || (b0 == 0xFE && (b1 and 0xC0) == 0x80)) return null
         var dstAllZero = true
         for (i in 24 until 40) {
             if (orig[i] != 0.toByte()) {

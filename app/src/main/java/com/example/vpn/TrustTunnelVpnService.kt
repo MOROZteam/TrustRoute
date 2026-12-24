@@ -9,6 +9,10 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.pm.ServiceInfo
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
+import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
@@ -65,7 +69,25 @@ class TrustTunnelVpnService : VpnService() {
     private val running = AtomicBoolean(false)
     private val tunWriteLock = Any()
 
-    private data class FlowKey(val srcIp: Int, val dstIp: Int, val ports: Int)
+    private class FlowKey(var srcIp: Int, var dstIp: Int, var ports: Int) {
+        override fun equals(other: Any?): Boolean {
+            if (this === other) return true
+            if (other !is FlowKey) return false
+            return srcIp == other.srcIp && dstIp == other.dstIp && ports == other.ports
+        }
+
+        override fun hashCode(): Int {
+            var result = srcIp
+            result = 31 * result + dstIp
+            result = 31 * result + ports
+            return result
+        }
+
+        fun immutableCopy(): FlowKey = FlowKey(srcIp, dstIp, ports)
+    }
+
+    // Reused strictly on the single-threaded TUN read loop for zero-alloc map lookups. Never insert into maps!
+    private val lookupKey = FlowKey(0, 0, 0)
 
     private val tcpSessions = ConcurrentHashMap<FlowKey, TcpSession>()
     private val udpSessions = ConcurrentHashMap<FlowKey, UdpSession>()
@@ -76,8 +98,33 @@ class TrustTunnelVpnService : VpnService() {
     private val lastUdpPruneMs = AtomicLong(0L)
     private val lastIcmpv4ReplyMs = AtomicLong(0L)
     private val lastIcmpv6ReplyMs = AtomicLong(0L)
+    private val lastRstReplyMs = AtomicLong(0L)
     private val icmpv4ReplyCount = AtomicInteger(0)
     private val icmpv6ReplyCount = AtomicInteger(0)
+    private val rstReplyCount = AtomicInteger(0)
+
+    private var networkCallbackRegistered = false
+    @Volatile
+    private var lastUnderlyingNetwork: Network? = null
+    private val underlyingNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            if (!running.get()) return
+            runCatching { setUnderlyingNetworks(arrayOf(network)) }
+            val prev = lastUnderlyingNetwork
+            lastUnderlyingNetwork = network
+            if (prev != null && prev != network) {
+                // Close stale pooled HTTP/2 sockets left half-open across Wi-Fi <-> cellular handovers
+                Http2ConnectionPool.closeScope("vpn")
+            }
+        }
+
+        override fun onLost(network: Network) {
+            if (!running.get()) return
+            if (lastUnderlyingNetwork == network) {
+                runCatching { setUnderlyingNetworks(null) }
+            }
+        }
+    }
 
     private data class DnsCacheEntry(val response: ByteArray, val expiresAtMs: Long)
 
@@ -151,6 +198,28 @@ class TrustTunnelVpnService : VpnService() {
         screenReceiverRegistered = false
     }
 
+    private fun registerNetworkCallback() {
+        if (networkCallbackRegistered) return
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return
+        lastUnderlyingNetwork = null
+        val request = NetworkRequest.Builder()
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
+            .addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            .build()
+        runCatching {
+            cm.registerNetworkCallback(request, underlyingNetworkCallback)
+            networkCallbackRegistered = true
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        if (!networkCallbackRegistered) return
+        val cm = getSystemService(ConnectivityManager::class.java)
+        runCatching { cm?.unregisterNetworkCallback(underlyingNetworkCallback) }
+        networkCallbackRegistered = false
+        lastUnderlyingNetwork = null
+    }
+
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> {
@@ -213,9 +282,14 @@ class TrustTunnelVpnService : VpnService() {
             val builder = Builder()
                 .setSession("TrustRoute · ${profile.name}")
                 .setMtu(1400)
+                .setBlocking(true)
                 .addAddress("10.233.233.1", 30)
                 .addRoute("0.0.0.0", 0)
                 .addDnsServer(dnsServer)
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                builder.setMetered(false)
+            }
 
             // Capture IPv6 default route into TUN so dual-stack WebRTC STUN/ICE cannot leak real IPv6
             runCatching {
@@ -238,6 +312,7 @@ class TrustTunnelVpnService : VpnService() {
             udp2Mux = Udp2Multiplexer(profile)
             running.set(true)
             registerScreenReceiver()
+            registerNetworkCallback()
 
             val endpointLabel = "${profile.effectiveHost}:${profile.effectivePort}"
             VpnRuntimeBus.setConnectionState(
@@ -399,6 +474,7 @@ class TrustTunnelVpnService : VpnService() {
 
     private fun stopVpn() {
         running.set(false)
+        unregisterNetworkCallback()
         unregisterScreenReceiver()
         speedJob?.cancel()
         speedJob = null
@@ -478,19 +554,20 @@ class TrustTunnelVpnService : VpnService() {
             if (read < 0) break
             if (read == 0) continue
 
-            // Fast zero-allocation skip for pure empty TCP ACKs (vast majority of download return packets)
-            if (PacketParser.isPureEmptyTcpAck(buffer, read)) {
-                VpnRuntimeBus.recordRawTx(read.toLong())
-                continue
-            }
-
             if (!PacketParser.parseIpv4Into(buffer, read, pkt)) {
                 val rst = PacketParser.buildIpv6TcpRstIfSyn(buffer, read)
                 if (rst != null) {
                     writeTunPacket(rst)
-                } else if (allowRateLimitedIcmp(lastIcmpv6ReplyMs, icmpv6ReplyCount, MAX_ICMP_PER_SEC)) {
-                    PacketParser.buildIcmpv6PortUnreachableIfUdp(buffer, read)?.let { icmp ->
-                        writeTunPacket(icmp)
+                } else {
+                    val orphanRst = PacketParser.buildIpv6TcpRstForOrphan(buffer, read)
+                    if (orphanRst != null) {
+                        if (allowRateLimitedIcmp(lastRstReplyMs, rstReplyCount, MAX_RST_PER_SEC)) {
+                            writeTunPacket(orphanRst)
+                        }
+                    } else if (allowRateLimitedIcmp(lastIcmpv6ReplyMs, icmpv6ReplyCount, MAX_ICMP_PER_SEC)) {
+                        PacketParser.buildIcmpv6PortUnreachableIfUdp(buffer, read)?.let { icmp ->
+                            writeTunPacket(icmp)
+                        }
                     }
                 }
                 continue
@@ -504,35 +581,38 @@ class TrustTunnelVpnService : VpnService() {
         }
     }
 
-    private fun flowKeyOf(pkt: MutableIpv4Packet): FlowKey = FlowKey(
-        srcIp = pkt.srcIpInt,
-        dstIp = pkt.dstIpInt,
-        ports = (pkt.srcPort shl 16) or (pkt.dstPort and 0xFFFF)
-    )
+    private fun populateLookupKey(pkt: MutableIpv4Packet): FlowKey {
+        lookupKey.srcIp = pkt.srcIpInt
+        lookupKey.dstIp = pkt.dstIpInt
+        lookupKey.ports = (pkt.srcPort shl 16) or (pkt.dstPort and 0xFFFF)
+        return lookupKey
+    }
 
     private fun handleUdpPacket(raw: ByteArray, rawLen: Int, pkt: MutableIpv4Packet) {
         if (pkt.payloadLength <= 0) return
         val isDns = pkt.dstPort == 53
-        val key = if (!isDns) flowKeyOf(pkt) else null
+        if (!isDns && PacketParser.isMulticastOrBroadcastIpv4(pkt.dstIpInt)) return
+        val queryKey = if (!isDns) populateLookupKey(pkt) else null
 
         // Fast path: reuse already-classified UDP flows without re-running RoutingEngine or SNI/STUN checks
-        if (key != null) {
-            val existingDirect = udpSessions[key]
+        if (queryKey != null) {
+            val existingDirect = udpSessions[queryKey]
             if (existingDirect != null) {
                 existingDirect.send(raw.copyOfRange(pkt.payloadOffset, pkt.payloadOffset + pkt.payloadLength))
                 return
             }
-            if (proxiedUdpFlows.containsKey(key)) {
+            if (proxiedUdpFlows.containsKey(queryKey)) {
                 val mux = udp2Mux ?: return
                 val payload = raw.copyOfRange(pkt.payloadOffset, pkt.payloadOffset + pkt.payloadLength)
                 val now = System.currentTimeMillis()
-                proxiedUdpFlows[key] = now
+                proxiedUdpFlows.replace(queryKey, now)
                 maybePruneProxiedUdpFlows(now)
                 mux.send(pkt.copySrcIp(raw), pkt.srcPort, pkt.copyDstIp(raw), pkt.dstPort, payload)
                 VpnRuntimeBus.recordProxyTraffic(txDelta = payload.size.toLong())
                 return
             }
         }
+        val key = queryKey?.immutableCopy()
 
         val srcIp = pkt.copySrcIp(raw)
         val dstIp = pkt.copyDstIp(raw)
@@ -830,12 +910,12 @@ class TrustTunnelVpnService : VpnService() {
     }
 
     private fun handleTcpPacket(raw: ByteArray, pkt: MutableIpv4Packet) {
-        val key = flowKeyOf(pkt)
-        val existing = tcpSessions[key]
+        val queryKey = populateLookupKey(pkt)
+        val existing = tcpSessions[queryKey]
 
         if (pkt.isRst) {
             existing?.close(asyncStreamClose = true)
-            tcpSessions.remove(key)
+            tcpSessions.remove(queryKey)
             VpnRuntimeBus.setActiveTcpFlows(tcpSessions.size)
             return
         }
@@ -858,8 +938,9 @@ class TrustTunnelVpnService : VpnService() {
                     }
                 }
             }
+            val ownedKey = queryKey.immutableCopy()
             val session = TcpSession(
-                key = key,
+                key = ownedKey,
                 clientIp = pkt.copySrcIp(raw),
                 clientPort = pkt.srcPort,
                 dstIp = pkt.copyDstIp(raw),
@@ -867,19 +948,29 @@ class TrustTunnelVpnService : VpnService() {
                 dstPort = pkt.dstPort,
                 clientInitialSeq = pkt.tcpSeq
             )
-            tcpSessions[key] = session
+            tcpSessions[ownedKey] = session
             VpnRuntimeBus.setActiveTcpFlows(tcpSessions.size)
             session.onSyn()
             return
         }
 
-        if (existing == null) return
+        if (existing == null || existing.isClosed) {
+            if (existing != null) tcpSessions.remove(queryKey)
+            if (allowRateLimitedIcmp(lastRstReplyMs, rstReplyCount, MAX_RST_PER_SEC)) {
+                PacketParser.buildIpv4TcpRstForOrphan(raw, pkt)?.let { rst ->
+                    writeTunPacket(rst)
+                }
+            }
+            return
+        }
 
         if (pkt.payloadLength > 0) {
             val payload = raw.copyOfRange(pkt.payloadOffset, pkt.payloadOffset + pkt.payloadLength)
-            existing.onClientData(payload, pkt.tcpSeq, pkt.isFin, pkt.isPsh)
+            existing.onClientData(payload, pkt.tcpSeq, pkt.isFin)
         } else if (pkt.isFin) {
             existing.onClientFin(pkt.tcpSeq)
+        } else {
+            existing.onClientEmptyAck(pkt.tcpSeq)
         }
     }
 
@@ -915,6 +1006,7 @@ class TrustTunnelVpnService : VpnService() {
         private val createdAtMs = System.currentTimeMillis()
 
         private val serverSeq = AtomicLong((System.nanoTime() and 0x7FFFFFFFL))
+        @Volatile
         private var clientNextSeq: Long = (clientInitialSeq + 1L) and 0xFFFFFFFFL
         private var synAckSeq: Long = 0L
         private var clientFinPending = false
@@ -922,9 +1014,7 @@ class TrustTunnelVpnService : VpnService() {
         private val bufferedBeforeConnect = ArrayList<ByteArray>()
         private val writeChannel = Channel<WriteCommand>(capacity = Channel.UNLIMITED)
         private val queuedWriteBytes = AtomicLong(0L)
-        private val ctrlPktBuf = ByteArray(40)
-        private var unackedInOrderPackets = 0
-        private var unackedInOrderBytes = 0
+        private val ctrlPktBuf = ByteArray(44)
 
         @Volatile
         private var upstreamStream: TunnelStream? = null
@@ -947,7 +1037,24 @@ class TrustTunnelVpnService : VpnService() {
 
         fun resendSynAck() {
             val ackNow = synchronized(stateLock) { clientNextSeq }
-            writeControlPacket(seq = synAckSeq, ack = ackNow, flags = TCP_SYN or TCP_ACK, windowSize = 65535)
+            val out = tunOutputStream ?: return
+            synchronized(tunWriteLock) {
+                val len = PacketParser.writeIpv4TcpSynAckWithMssInto(
+                    out = ctrlPktBuf,
+                    srcIp = dstIp,
+                    srcPort = dstPort,
+                    dstIp = clientIp,
+                    dstPort = clientPort,
+                    seq = synAckSeq,
+                    ack = ackNow,
+                    windowSize = 65535,
+                    mss = TCP_MSS
+                )
+                runCatching {
+                    out.write(ctrlPktBuf, 0, len)
+                    VpnRuntimeBus.recordRawRx(len.toLong())
+                }
+            }
         }
 
         private fun writeControlPacket(seq: Long, ack: Long, flags: Int, windowSize: Int) {
@@ -971,13 +1078,12 @@ class TrustTunnelVpnService : VpnService() {
             }
         }
 
-        fun onClientData(payload: ByteArray, seq: Long, hasFin: Boolean, hasPsh: Boolean) {
+        fun onClientData(payload: ByteArray, seq: Long, hasFin: Boolean) {
             if (closed.get()) return
             var firstConnectPayload: ByteArray? = null
             val orderedChunks = ArrayList<ByteArray>()
             var shouldHalfClose = false
             val ackToSend: Long
-            var emitImmediateAck = true
 
             var deferredAck: Long? = null
             var deferredHalfClose = false
@@ -1014,43 +1120,27 @@ class TrustTunnelVpnService : VpnService() {
                 }
 
                 if (deferredAck == null) {
-
-                // Drain any contiguous out-of-order segments now ready
-                while (outOfOrder.isNotEmpty()) {
-                    val firstEntry = outOfOrder.firstEntry() ?: break
-                    val entryCmp = PacketParser.seqCompare(firstEntry.key, clientNextSeq)
-                    if (entryCmp > 0) break
-                    outOfOrder.pollFirstEntry()
-                    val data = firstEntry.value
-                    val skip = if (entryCmp < 0) ((clientNextSeq - firstEntry.key) and 0xFFFFFFFFL).toInt() else 0
-                    if (skip < data.size) {
-                        val slice = if (skip == 0) data else data.copyOfRange(skip, data.size)
-                        orderedChunks.add(slice)
-                        clientNextSeq = (clientNextSeq + slice.size.toLong()) and 0xFFFFFFFFL
+                    // Drain any contiguous out-of-order segments now ready
+                    while (outOfOrder.isNotEmpty()) {
+                        val firstEntry = outOfOrder.firstEntry() ?: break
+                        val entryCmp = PacketParser.seqCompare(firstEntry.key, clientNextSeq)
+                        if (entryCmp > 0) break
+                        outOfOrder.pollFirstEntry()
+                        val data = firstEntry.value
+                        val skip = if (entryCmp < 0) ((clientNextSeq - firstEntry.key) and 0xFFFFFFFFL).toInt() else 0
+                        if (skip < data.size) {
+                            val slice = if (skip == 0) data else data.copyOfRange(skip, data.size)
+                            orderedChunks.add(slice)
+                            clientNextSeq = (clientNextSeq + slice.size.toLong()) and 0xFFFFFFFFL
+                        }
                     }
-                }
 
-                if (hasFin) {
-                    clientFinPending = true
-                    clientNextSeq = (clientNextSeq + 1L) and 0xFFFFFFFFL
-                    shouldHalfClose = true
-                }
-                ackToSend = clientNextSeq
-
-                // Safe RFC 1122 delayed ACK: coalesce pure bulk upload segments (no PSH/FIN/OOO)
-                if (!hasPsh && !hasFin && cmp == 0 && outOfOrder.isEmpty() && payload.size >= 1200) {
-                    unackedInOrderPackets++
-                    unackedInOrderBytes += payload.size
-                    if (unackedInOrderPackets < 2 && unackedInOrderBytes < 2720 && advertisedWindow() > 0) {
-                        emitImmediateAck = false
-                    } else {
-                        unackedInOrderPackets = 0
-                        unackedInOrderBytes = 0
+                    if (hasFin) {
+                        clientFinPending = true
+                        clientNextSeq = (clientNextSeq + 1L) and 0xFFFFFFFFL
+                        shouldHalfClose = true
                     }
-                } else {
-                    unackedInOrderPackets = 0
-                    unackedInOrderBytes = 0
-                }
+                    ackToSend = clientNextSeq
 
                     if (upstreamStream == null) {
                         bufferedBeforeConnect.addAll(orderedChunks)
@@ -1059,8 +1149,6 @@ class TrustTunnelVpnService : VpnService() {
                         }
                     }
                 } else {
-                    unackedInOrderPackets = 0
-                    unackedInOrderBytes = 0
                     ackToSend = clientNextSeq
                 }
             }
@@ -1073,9 +1161,7 @@ class TrustTunnelVpnService : VpnService() {
                 }
                 return
             }
-            if (emitImmediateAck) {
-                sendAck(ackToSend)
-            }
+            sendAck(ackToSend)
 
             if (firstConnectPayload != null) {
                 val helloInfo = PacketParser.extractTlsClientHelloInfo(firstConnectPayload!!)
@@ -1095,6 +1181,14 @@ class TrustTunnelVpnService : VpnService() {
             }
         }
 
+        fun onClientEmptyAck(seq: Long) {
+            if (closed.get()) return
+            val expected = clientNextSeq
+            if (PacketParser.seqCompare(seq, expected) == 0) return
+            // Reply to TCP keep-alive probes (seq = expected - 1), zero-window probes, or ACK gaps
+            sendAck(expected)
+        }
+
         fun onClientFin(finSeq: Long) {
             if (closed.get()) return
             var sendHalfClose = false
@@ -1107,8 +1201,6 @@ class TrustTunnelVpnService : VpnService() {
                         sendHalfClose = true
                     }
                 }
-                unackedInOrderPackets = 0
-                unackedInOrderBytes = 0
                 ackVal = clientNextSeq
             }
             sendAck(ackVal)
@@ -1333,11 +1425,7 @@ class TrustTunnelVpnService : VpnService() {
                     if (n == -1) break
                     val out = tunOutputStream ?: break
                     val baseSeq = serverSeq.getAndAdd(n.toLong()) and 0xFFFFFFFFL
-                    val ackNow = synchronized(stateLock) {
-                        unackedInOrderPackets = 0
-                        unackedInOrderBytes = 0
-                        clientNextSeq
-                    }
+                    val ackNow = clientNextSeq
                     val winNow = advertisedWindow()
                     var totalWireBytes = 0L
                     synchronized(tunWriteLock) {
@@ -1763,6 +1851,7 @@ class TrustTunnelVpnService : VpnService() {
         private const val UNCONNECTED_TCP_TIMEOUT_MS = 15_000L
         private const val TCP_MSS = 1360
         private const val MAX_ICMP_PER_SEC = 10
+        private const val MAX_RST_PER_SEC = 20
         private const val UDP2_MAX_BACKOFF_MS = 5 * 60 * 1000L
         private const val UDP2_ERROR_LOG_THROTTLE_MS = 60_000L
         private val TUN_CLIENT_IPV4 = byteArrayOf(10, 233.toByte(), 233.toByte(), 1)

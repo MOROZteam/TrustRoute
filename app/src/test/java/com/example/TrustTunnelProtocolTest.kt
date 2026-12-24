@@ -746,6 +746,181 @@ class TrustTunnelProtocolTest {
             serverThread.join(1_000)
         }
     }
+
+    @Test
+    fun tunFixesSynAckMssMulticastAndOrphanRstBehaveCorrectly() {
+        val src = byteArrayOf(10, 233.toByte(), 233.toByte(), 1)
+        val dst = byteArrayOf(93.toByte(), 184.toByte(), 216.toByte(), 34)
+
+        // 1. SYN+ACK with MSS = 1360 option (44-byte packet, data offset 6)
+        val buf = ByteArray(64)
+        val len = PacketParser.writeIpv4TcpSynAckWithMssInto(
+            out = buf,
+            srcIp = dst,
+            srcPort = 443,
+            dstIp = src,
+            dstPort = 54321,
+            seq = 1000L,
+            ack = 2001L,
+            windowSize = 65535,
+            mss = 1360
+        )
+        assertEquals(44, len)
+        assertEquals(0x60, buf[32].toInt() and 0xFF) // 24-byte TCP header
+        assertEquals(TCP_SYN or TCP_ACK, buf[33].toInt() and 0x3F)
+        assertEquals(0x02, buf[40].toInt() and 0xFF) // MSS kind
+        assertEquals(0x04, buf[41].toInt() and 0xFF) // MSS length
+        assertEquals(1360, ((buf[42].toInt() and 0xFF) shl 8) or (buf[43].toInt() and 0xFF))
+        val parsedSynAck = PacketParser.parseIpv4(buf, len)!!
+        assertEquals(24, parsedSynAck.tcpDataOffset)
+        assertEquals(0, parsedSynAck.payloadLength)
+        assertTrue(parsedSynAck.isSyn && parsedSynAck.isAck)
+
+        // 2. Multicast / broadcast / unspecified IPv4 drop helper
+        assertTrue(PacketParser.isMulticastOrBroadcastIpv4(PacketParser.ipv4BytesToInt(byteArrayOf(224.toByte(), 0, 0, 251.toByte()))))
+        assertTrue(PacketParser.isMulticastOrBroadcastIpv4(PacketParser.ipv4BytesToInt(byteArrayOf(239.toByte(), 255.toByte(), 255.toByte(), 250.toByte()))))
+        assertTrue(PacketParser.isMulticastOrBroadcastIpv4(PacketParser.ipv4BytesToInt(byteArrayOf(255.toByte(), 255.toByte(), 255.toByte(), 255.toByte()))))
+        assertTrue(PacketParser.isMulticastOrBroadcastIpv4(PacketParser.ipv4BytesToInt(byteArrayOf(0, 0, 0, 0))))
+        assertFalse(PacketParser.isMulticastOrBroadcastIpv4(PacketParser.ipv4BytesToInt(byteArrayOf(1, 1, 1, 1))))
+        assertFalse(PacketParser.isMulticastOrBroadcastIpv4(PacketParser.ipv4BytesToInt(byteArrayOf(192.toByte(), 168.toByte(), 1, 1))))
+
+        // 3. IPv4 orphan TCP RST (RFC 793 §3.4)
+        val mut = com.example.vpn.MutableIpv4Packet()
+        val orphanAck = PacketParser.buildIpv4TcpPacket(src, 50001, dst, 443, 500L, 900L, TCP_ACK)
+        assertTrue(PacketParser.parseIpv4Into(orphanAck, orphanAck.size, mut))
+        val rstFromAck = PacketParser.buildIpv4TcpRstForOrphan(orphanAck, mut)!!
+        val parsedRstAck = PacketParser.parseIpv4(rstFromAck, rstFromAck.size)!!
+        assertTrue(parsedRstAck.isRst && !parsedRstAck.isAck)
+        assertEquals(900L, parsedRstAck.tcpSeq)
+        assertEquals(0L, parsedRstAck.tcpAck)
+
+        val orphanFin = PacketParser.buildIpv4TcpPacket(src, 50001, dst, 443, 500L, 0L, 0x01) // FIN without ACK
+        assertTrue(PacketParser.parseIpv4Into(orphanFin, orphanFin.size, mut))
+        val rstFromFin = PacketParser.buildIpv4TcpRstForOrphan(orphanFin, mut)!!
+        val parsedRstFin = PacketParser.parseIpv4(rstFromFin, rstFromFin.size)!!
+        assertTrue(parsedRstFin.isRst && parsedRstFin.isAck)
+        assertEquals(0L, parsedRstFin.tcpSeq)
+        assertEquals(501L, parsedRstFin.tcpAck)
+
+        val plainSyn = PacketParser.buildIpv4TcpPacket(src, 50001, dst, 443, 500L, 0L, TCP_SYN)
+        assertTrue(PacketParser.parseIpv4Into(plainSyn, plainSyn.size, mut))
+        assertEquals(null, PacketParser.buildIpv4TcpRstForOrphan(plainSyn, mut))
+
+        val plainRst = PacketParser.buildIpv4TcpPacket(src, 50001, dst, 443, 500L, 0L, 0x04)
+        assertTrue(PacketParser.parseIpv4Into(plainRst, plainRst.size, mut))
+        assertEquals(null, PacketParser.buildIpv4TcpRstForOrphan(plainRst, mut))
+
+        // 4. IPv6 orphan TCP RST (RFC 793 §3.4)
+        val v6Ack = ByteArray(60).apply {
+            this[0] = 0x60.toByte()
+            this[5] = 20.toByte()
+            this[6] = PROTO_TCP.toByte()
+            this[7] = 64.toByte()
+            this[8] = 0xFD.toByte(); this[23] = 1
+            this[24] = 0x26; this[25] = 0x06; this[39] = 1
+            this[40] = 0xC0.toByte(); this[41] = 0x01 // srcPort 49153
+            this[42] = 0x01; this[43] = 0xBB.toByte() // dstPort 443
+            this[47] = 50 // seq = 50
+            this[51] = 77 // ack = 77
+            this[52] = 0x50.toByte()
+            this[53] = TCP_ACK.toByte()
+        }
+        val v6Rst = PacketParser.buildIpv6TcpRstForOrphan(v6Ack, v6Ack.size)!!
+        assertEquals(0x04, v6Rst[53].toInt() and 0x3F) // RST only
+        assertEquals(77, v6Rst[47].toInt() and 0xFF) // seq = orig ack
+
+        val v6Fin = v6Ack.clone().apply { this[51] = 0; this[53] = 0x01 }
+        val v6RstAck = PacketParser.buildIpv6TcpRstForOrphan(v6Fin, v6Fin.size)!!
+        assertEquals(0x14, v6RstAck[53].toInt() and 0x3F) // RST|ACK
+        assertEquals(51, v6RstAck[51].toInt() and 0xFF) // ack = seq + 1
+
+        // 5. ICMPv6 skips link-local (fe80::/10) and unspecified (::)
+        val v6LinkLocalUdp = ByteArray(68).apply {
+            this[0] = 0x60.toByte()
+            this[5] = 28.toByte()
+            this[6] = PROTO_UDP.toByte()
+            this[7] = 64.toByte()
+            this[8] = 0xFD.toByte(); this[23] = 1
+            this[24] = 0xFE.toByte(); this[25] = 0x80.toByte(); this[39] = 1
+        }
+        assertEquals(null, PacketParser.buildIcmpv6PortUnreachableIfUdp(v6LinkLocalUdp, v6LinkLocalUdp.size))
+        val v6UnspecUdp = v6LinkLocalUdp.clone().apply { this[24] = 0; this[25] = 0; this[39] = 0 }
+        assertEquals(null, PacketParser.buildIcmpv6PortUnreachableIfUdp(v6UnspecUdp, v6UnspecUdp.size))
+    }
+
+    @Test(timeout = 5_000)
+    fun http2MultiplexerWriteThrowsInsteadOfSpinningWhenRemoteEndedWithZeroWindow() {
+        val server = java.net.ServerSocket(0)
+        val serverThread = Thread {
+            server.accept().use { sock ->
+                val ins = DataInputStream(sock.getInputStream())
+                val outs = sock.getOutputStream()
+                val outLock = Any()
+
+                fun writeFrame(type: Int, flags: Int, sid: Int, payload: ByteArray) {
+                    val hdr = byteArrayOf(
+                        ((payload.size ushr 16) and 0xFF).toByte(),
+                        ((payload.size ushr 8) and 0xFF).toByte(),
+                        (payload.size and 0xFF).toByte(),
+                        type.toByte(),
+                        flags.toByte(),
+                        ((sid ushr 24) and 0x7F).toByte(),
+                        ((sid ushr 16) and 0xFF).toByte(),
+                        ((sid ushr 8) and 0xFF).toByte(),
+                        (sid and 0xFF).toByte()
+                    )
+                    synchronized(outLock) {
+                        outs.write(hdr)
+                        if (payload.isNotEmpty()) outs.write(payload)
+                        outs.flush()
+                    }
+                }
+
+                ins.readFully(ByteArray(24)) // preface
+                // Send SETTINGS with INITIAL_WINDOW_SIZE (0x04) = 0
+                writeFrame(0x4, 0x0, 0, byteArrayOf(0x00, 0x04, 0x00, 0x00, 0x00, 0x00))
+
+                val hdr = ByteArray(9)
+                while (true) {
+                    try {
+                        ins.readFully(hdr)
+                    } catch (_: Exception) {
+                        break
+                    }
+                    val len = ((hdr[0].toInt() and 0xFF) shl 16) or ((hdr[1].toInt() and 0xFF) shl 8) or (hdr[2].toInt() and 0xFF)
+                    val type = hdr[3].toInt() and 0xFF
+                    val flags = hdr[4].toInt() and 0xFF
+                    val sid = ((hdr[5].toInt() and 0x7F) shl 24) or ((hdr[6].toInt() and 0xFF) shl 16) or ((hdr[7].toInt() and 0xFF) shl 8) or (hdr[8].toInt() and 0xFF)
+                    if (len > 0) ins.readFully(ByteArray(len))
+
+                    when (type) {
+                        0x4 -> if ((flags and 0x1) == 0) writeFrame(0x4, 0x1, 0, ByteArray(0))
+                        0x1 -> {
+                            // Reply :status 200 with END_HEADERS | END_STREAM (0x05)
+                            writeFrame(0x1, 0x5, sid, byteArrayOf(0x88.toByte()))
+                        }
+                    }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val clientSock = java.net.Socket("127.0.0.1", server.localPort)
+        val conn = com.example.vpn.Http2MultiplexedConnection(clientSock)
+        try {
+            conn.start()
+            val stream = conn.openStream("ended.example:443", null, null, 5_000)!!
+            var threw = false
+            try {
+                stream.outputStream.write(ByteArray(16))
+            } catch (_: java.io.IOException) {
+                threw = true
+            }
+            assertTrue("Expected IOException instead of busy-loop when remoteEnded && window==0", threw)
+            stream.close()
+        } finally {
+            conn.close()
+            server.close()
+            serverThread.join(1_000)
+        }
+    }
 }
-
-
