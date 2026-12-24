@@ -103,6 +103,7 @@ fun UpdateBannerPlate(
         Surface(
             modifier = Modifier
                 .fillMaxWidth()
+                .padding(top = 8.dp)
                 .testTag("update_banner_plate"),
             shape = RoundedCornerShape(14.dp),
             color = MaterialTheme.colorScheme.surfaceContainer,

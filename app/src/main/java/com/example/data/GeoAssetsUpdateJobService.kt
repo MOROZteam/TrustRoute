@@ -123,6 +123,7 @@ object GeoAssetsUpdateScheduler {
 
 class GeoAssetsUpdateJobService : JobService() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val isStopped = AtomicBoolean(false)
     private var activeJob: Job? = null
 
     override fun onStartJob(params: JobParameters?): Boolean {
@@ -130,6 +131,7 @@ class GeoAssetsUpdateJobService : JobService() {
             GeoAssetsUpdateScheduler.syncSchedule(applicationContext, false)
             return false
         }
+        isStopped.set(false)
         activeJob?.cancel()
         activeJob = serviceScope.launch {
             var shouldReschedule = false
@@ -141,13 +143,16 @@ class GeoAssetsUpdateJobService : JobService() {
             } catch (_: Exception) {
                 shouldReschedule = false
             } finally {
-                jobFinished(params, shouldReschedule)
+                if (!isStopped.get()) {
+                    jobFinished(params, shouldReschedule)
+                }
             }
         }
         return true
     }
 
     override fun onStopJob(params: JobParameters?): Boolean {
+        isStopped.set(true)
         activeJob?.cancel()
         activeJob = null
         return true

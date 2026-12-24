@@ -307,8 +307,7 @@ fun VpnScreen(
                     onCancelDownload = onCancelUpdateDownload,
                     onInstall = onInstallUpdate,
                     onOpenDetails = onOpenUpdateDetails,
-                    onDismiss = onDismissUpdateBanner,
-                    modifier = Modifier.padding(top = 8.dp)
+                    onDismiss = onDismissUpdateBanner
                 )
             }
         }
