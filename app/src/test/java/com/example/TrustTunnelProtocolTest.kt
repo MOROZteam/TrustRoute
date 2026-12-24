@@ -549,5 +549,203 @@ class TrustTunnelProtocolTest {
         assertTrue(com.example.engine.RoutingEngine.extractTargetHost(cleanHost) === cleanHost)
         assertEquals("example.com", com.example.engine.RoutingEngine.extractTargetHost("https://example.com:8443/path?a=1"))
     }
+
+    @Test
+    fun zeroAllocPacketWritersAndParserMatchBuilders() {
+        val src = byteArrayOf(10, 233.toByte(), 233.toByte(), 1)
+        val dst = byteArrayOf(93.toByte(), 184.toByte(), 216.toByte(), 34)
+        val payload = "battery-fix-payload-123456".toByteArray()
+
+        val expectedTcp = PacketParser.buildIpv4TcpPacket(src, 41234, dst, 443, 1000L, 2000L, TCP_ACK or 0x08, payload, 0, payload.size, 32768)
+        val tcpBuf = ByteArray(1400) { 0x5A } // dirty buffer verifies header fields are cleared
+        val tcpLen = PacketParser.writeIpv4TcpPacketInto(tcpBuf, src, 41234, dst, 443, 1000L, 2000L, TCP_ACK or 0x08, payload, 0, payload.size, 32768)
+        assertEquals(expectedTcp.size, tcpLen)
+        assertArrayEquals(expectedTcp, tcpBuf.copyOfRange(0, tcpLen))
+
+        val mut = com.example.vpn.MutableIpv4Packet()
+        assertTrue(PacketParser.parseIpv4Into(tcpBuf, tcpLen, mut))
+        assertEquals(PROTO_TCP, mut.protocol)
+        assertEquals(41234, mut.srcPort)
+        assertEquals(443, mut.dstPort)
+        assertEquals(1000L, mut.tcpSeq)
+        assertEquals(2000L, mut.tcpAck)
+        assertEquals("93.184.216.34", mut.dstIpString())
+        assertEquals(payload.size, mut.payloadLength)
+
+        val expectedUdp = PacketParser.buildIpv4UdpPacket(src, 53000, dst, 53, payload)
+        val udpBuf = ByteArray(1400) { 0x7E }
+        val udpLen = PacketParser.writeIpv4UdpPacketInto(udpBuf, src, 53000, dst, 53, payload, 0, payload.size)
+        assertEquals(expectedUdp.size, udpLen)
+        assertArrayEquals(expectedUdp, udpBuf.copyOfRange(0, udpLen))
+
+        assertTrue(PacketParser.parseIpv4Into(udpBuf, udpLen, mut))
+        assertEquals(PROTO_UDP, mut.protocol)
+        assertEquals(53000, mut.srcPort)
+        assertEquals(53, mut.dstPort)
+        assertEquals(payload.size, mut.payloadLength)
+    }
+
+    @Test
+    fun icmpv4AndIcmpv6PortUnreachableStopRetryStormsSafely() {
+        val src = byteArrayOf(10, 233.toByte(), 233.toByte(), 1)
+        val dst = byteArrayOf(142.toByte(), 250.toByte(), 185.toByte(), 78)
+        val quicPkt = PacketParser.buildIpv4UdpPacket(src, 55555, dst, 443, ByteArray(64))
+
+        val icmp4 = PacketParser.buildIcmpv4PortUnreachable(quicPkt, quicPkt.size)
+        assertNotNull(icmp4)
+        icmp4!!
+        assertEquals(56, icmp4.size) // 20 outer IP + 8 ICMP + 20 inner IP + 8 inner UDP
+        assertEquals(com.example.vpn.PROTO_ICMP, icmp4[9].toInt() and 0xFF)
+        assertEquals(3, icmp4[20].toInt() and 0xFF) // Type 3: Destination Unreachable
+        assertEquals(3, icmp4[21].toInt() and 0xFF) // Code 3: Port Unreachable
+        assertArrayEquals(dst, icmp4.copyOfRange(12, 16))
+        assertArrayEquals(src, icmp4.copyOfRange(16, 20))
+        assertArrayEquals(quicPkt.copyOfRange(0, 28), icmp4.copyOfRange(28, 56))
+
+        // IPv6 UDP unicast -> ICMPv6 Type 1 Code 4
+        val v6Udp = ByteArray(68)
+        v6Udp[0] = 0x60.toByte()
+        v6Udp[5] = 28.toByte()
+        v6Udp[6] = PROTO_UDP.toByte()
+        v6Udp[7] = 64.toByte()
+        v6Udp[8] = 0xFD.toByte(); v6Udp[23] = 1
+        v6Udp[24] = 0x26; v6Udp[25] = 0x06; v6Udp[39] = 1
+        val icmp6 = PacketParser.buildIcmpv6PortUnreachableIfUdp(v6Udp, v6Udp.size)
+        assertNotNull(icmp6)
+        icmp6!!
+        assertEquals(com.example.vpn.PROTO_ICMPV6, icmp6[6].toInt() and 0xFF)
+        assertEquals(1, icmp6[40].toInt() and 0xFF) // Type 1: Destination Unreachable
+        assertEquals(4, icmp6[41].toInt() and 0xFF) // Code 4: Port Unreachable
+        assertArrayEquals(v6Udp.copyOfRange(24, 40), icmp6.copyOfRange(8, 24))
+        assertArrayEquals(v6Udp.copyOfRange(8, 24), icmp6.copyOfRange(24, 40))
+
+        // Multicast IPv6 UDP must be ignored
+        val v6Mcast = v6Udp.clone().apply { this[24] = 0xFF.toByte() }
+        assertEquals(null, PacketParser.buildIcmpv6PortUnreachableIfUdp(v6Mcast, v6Mcast.size))
+    }
+
+    @Test
+    fun dnsCacheTtlCachesEmptyNoErrorAndClampsTo1800s() {
+        val emptyNoError = ByteArray(12).apply {
+            this[2] = 0x81.toByte()
+            this[3] = 0x80.toByte() // NOERROR
+            this[5] = 1 // QDCOUNT=1, ANCOUNT=0
+        }
+        assertEquals(120L, PacketParser.extractDnsCacheTtlSeconds(emptyNoError))
+
+        val nxDomain = emptyNoError.clone().apply { this[3] = 0x83.toByte() }
+        assertEquals(0L, PacketParser.extractDnsCacheTtlSeconds(nxDomain))
+
+        // Minimal A-record response with TTL = 3600s should clamp to 1800s
+        val longTtlResp = ByteArrayOutputStream().apply {
+            write(0x12); write(0x34)
+            write(0x81); write(0x80)
+            write(0x00); write(0x01) // QDCOUNT=1
+            write(0x00); write(0x01) // ANCOUNT=1
+            write(ByteArray(4))
+            write(1); write('a'.code); write(0)
+            write(0x00); write(0x01) // QTYPE A
+            write(0x00); write(0x01) // QCLASS IN
+            write(0xC0); write(0x0C) // pointer to name
+            write(0x00); write(0x01) // TYPE A
+            write(0x00); write(0x01) // CLASS IN
+            write(0x00); write(0x00); write(0x0E); write(0x10) // TTL = 3600
+            write(0x00); write(0x04) // RDLENGTH = 4
+            write(byteArrayOf(1, 2, 3, 4))
+        }.toByteArray()
+        assertEquals(1800L, PacketParser.extractDnsCacheTtlSeconds(longTtlResp))
+    }
+
+    @Test
+    fun http2MultiplexerSharesSingleSocketAcrossConcurrentStreams() {
+        val server = java.net.ServerSocket(0)
+        val serverThread = Thread {
+            server.accept().use { sock ->
+                val ins = DataInputStream(sock.getInputStream())
+                val outs = sock.getOutputStream()
+                val outLock = Any()
+
+                fun writeFrame(type: Int, flags: Int, sid: Int, payload: ByteArray) {
+                    val hdr = byteArrayOf(
+                        ((payload.size ushr 16) and 0xFF).toByte(),
+                        ((payload.size ushr 8) and 0xFF).toByte(),
+                        (payload.size and 0xFF).toByte(),
+                        type.toByte(),
+                        flags.toByte(),
+                        ((sid ushr 24) and 0x7F).toByte(),
+                        ((sid ushr 16) and 0xFF).toByte(),
+                        ((sid ushr 8) and 0xFF).toByte(),
+                        (sid and 0xFF).toByte()
+                    )
+                    synchronized(outLock) {
+                        outs.write(hdr)
+                        if (payload.isNotEmpty()) outs.write(payload)
+                        outs.flush()
+                    }
+                }
+
+                // Read HTTP/2 preface
+                val preface = ByteArray(24)
+                ins.readFully(preface)
+                // Send server SETTINGS ACK-less empty frame
+                writeFrame(0x4, 0x0, 0, ByteArray(0))
+
+                val hdr = ByteArray(9)
+                while (true) {
+                    try {
+                        ins.readFully(hdr)
+                    } catch (_: Exception) {
+                        break
+                    }
+                    val len = ((hdr[0].toInt() and 0xFF) shl 16) or ((hdr[1].toInt() and 0xFF) shl 8) or (hdr[2].toInt() and 0xFF)
+                    val type = hdr[3].toInt() and 0xFF
+                    val flags = hdr[4].toInt() and 0xFF
+                    val sid = ((hdr[5].toInt() and 0x7F) shl 24) or ((hdr[6].toInt() and 0xFF) shl 16) or ((hdr[7].toInt() and 0xFF) shl 8) or (hdr[8].toInt() and 0xFF)
+                    val payload = ByteArray(len).also { if (len > 0) ins.readFully(it) }
+
+                    when (type) {
+                        0x4 -> if ((flags and 0x1) == 0) writeFrame(0x4, 0x1, 0, ByteArray(0)) // SETTINGS ACK
+                        0x1 -> {
+                            // Reply :status 200 (HPACK static index 8 = 0x88)
+                            writeFrame(0x1, 0x4, sid, byteArrayOf(0x88.toByte()))
+                        }
+                        0x0 -> {
+                            // Echo DATA back with END_STREAM
+                            writeFrame(0x0, 0x1, sid, payload)
+                        }
+                        0x6 -> if ((flags and 0x1) == 0) writeFrame(0x6, 0x1, 0, payload) // PING ACK
+                    }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val clientSock = java.net.Socket("127.0.0.1", server.localPort)
+        val conn = com.example.vpn.Http2MultiplexedConnection(clientSock)
+        try {
+            conn.start()
+            val s1 = conn.openStream("a.example:443", null, null, 5_000)!!
+            val s2 = conn.openStream("b.example:443", null, null, 5_000)!!
+            assertEquals(2, conn.activeStreamCount)
+
+            val m1 = "stream-one".toByteArray()
+            val m2 = "stream-two".toByteArray()
+            s1.outputStream.write(m1); s1.outputStream.flush()
+            s2.outputStream.write(m2); s2.outputStream.flush()
+
+            val r1 = ByteArray(m1.size); DataInputStream(s1.inputStream).readFully(r1)
+            val r2 = ByteArray(m2.size); DataInputStream(s2.inputStream).readFully(r2)
+            assertArrayEquals(m1, r1)
+            assertArrayEquals(m2, r2)
+
+            s1.close()
+            s2.close()
+            assertEquals(0, conn.activeStreamCount)
+        } finally {
+            conn.close()
+            server.close()
+            serverThread.join(1_000)
+        }
+    }
 }
+
 

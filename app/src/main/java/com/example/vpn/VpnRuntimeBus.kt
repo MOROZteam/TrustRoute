@@ -196,7 +196,7 @@ object VpnRuntimeBus {
     }
 
     private fun markDirtyAndWake() {
-        if (!dirty.compareAndSet(false, true)) return
+        if (dirty.get() || !dirty.compareAndSet(false, true)) return
         if (shouldTickSpeed(screenInteractive) && signalQueued.compareAndSet(false, true)) {
             activitySignal.trySend(Unit)
         }

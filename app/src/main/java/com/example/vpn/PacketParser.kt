@@ -31,9 +31,41 @@ data class ParsedIpv4Packet(
     val isRst: Boolean get() = (tcpFlags and TCP_RST) != 0
 }
 
+/**
+ * Reusable mutable IPv4 header view for zero-allocation hot-path packet dispatch.
+ */
+class MutableIpv4Packet {
+    var headerLength: Int = 0
+    var totalLength: Int = 0
+    var protocol: Int = 0
+    var srcIpInt: Int = 0
+    var dstIpInt: Int = 0
+    var srcPort: Int = 0
+    var dstPort: Int = 0
+    var tcpSeq: Long = 0L
+    var tcpAck: Long = 0L
+    var tcpFlags: Int = 0
+    var tcpDataOffset: Int = 0
+    var payloadOffset: Int = 0
+    var payloadLength: Int = 0
+
+    val isSyn: Boolean get() = (tcpFlags and TCP_SYN) != 0
+    val isAck: Boolean get() = (tcpFlags and TCP_ACK) != 0
+    val isFin: Boolean get() = (tcpFlags and TCP_FIN) != 0
+    val isRst: Boolean get() = (tcpFlags and TCP_RST) != 0
+    val isPsh: Boolean get() = (tcpFlags and TCP_PSH) != 0
+
+    fun copySrcIp(buf: ByteArray): ByteArray = buf.copyOfRange(12, 16)
+    fun copyDstIp(buf: ByteArray): ByteArray = buf.copyOfRange(16, 20)
+
+    fun dstIpString(): String =
+        "${(dstIpInt ushr 24) and 0xFF}.${(dstIpInt ushr 16) and 0xFF}.${(dstIpInt ushr 8) and 0xFF}.${dstIpInt and 0xFF}"
+}
+
 const val PROTO_ICMP = 1
 const val PROTO_TCP = 6
 const val PROTO_UDP = 17
+const val PROTO_ICMPV6 = 58
 
 const val TCP_FIN = 0x01
 const val TCP_SYN = 0x02
@@ -133,13 +165,66 @@ object PacketParser {
     }
 
     /**
+     * Zero-allocation IPv4 TCP/UDP parser populating [out] directly from [buf].
+     */
+    fun parseIpv4Into(buf: ByteArray, length: Int, out: MutableIpv4Packet): Boolean {
+        if (length < 20) return false
+        val version = (buf[0].toInt() ushr 4) and 0x0F
+        if (version != 4) return false
+        val ihl = (buf[0].toInt() and 0x0F) * 4
+        if (ihl < 20 || ihl > length) return false
+
+        val totalLen = (((buf[2].toInt() and 0xFF) shl 8) or (buf[3].toInt() and 0xFF)).coerceAtMost(length)
+        val proto = buf[9].toInt() and 0xFF
+        if (proto != PROTO_TCP && proto != PROTO_UDP) return false
+
+        out.headerLength = ihl
+        out.totalLength = totalLen
+        out.protocol = proto
+        out.srcIpInt = ipv4BytesToInt(buf, 12)
+        out.dstIpInt = ipv4BytesToInt(buf, 16)
+
+        return when (proto) {
+            PROTO_TCP -> {
+                if (totalLen < ihl + 20) return false
+                val dataOffset = ((buf[ihl + 12].toInt() ushr 4) and 0x0F) * 4
+                if (dataOffset < 20 || ihl + dataOffset > totalLen) return false
+                out.srcPort = readU16(buf, ihl)
+                out.dstPort = readU16(buf, ihl + 2)
+                out.tcpSeq = readU32(buf, ihl + 4)
+                out.tcpAck = readU32(buf, ihl + 8)
+                out.tcpDataOffset = dataOffset
+                out.tcpFlags = buf[ihl + 13].toInt() and 0x3F
+                out.payloadOffset = ihl + dataOffset
+                out.payloadLength = (totalLen - out.payloadOffset).coerceAtLeast(0)
+                true
+            }
+            PROTO_UDP -> {
+                if (totalLen < ihl + 8) return false
+                out.srcPort = readU16(buf, ihl)
+                out.dstPort = readU16(buf, ihl + 2)
+                val udpLen = readU16(buf, ihl + 4)
+                out.tcpSeq = 0L
+                out.tcpAck = 0L
+                out.tcpFlags = 0
+                out.tcpDataOffset = 0
+                out.payloadOffset = ihl + 8
+                val maxPayload = (totalLen - out.payloadOffset).coerceAtLeast(0)
+                out.payloadLength = (udpLen - 8).coerceIn(0, maxPayload)
+                true
+            }
+            else -> false
+        }
+    }
+
+    /**
      * Reads a 4-byte IPv4 address as a packed big-endian Int without allocation.
      */
-    fun ipv4BytesToInt(ip: ByteArray): Int =
-        ((ip[0].toInt() and 0xFF) shl 24) or
-            ((ip[1].toInt() and 0xFF) shl 16) or
-            ((ip[2].toInt() and 0xFF) shl 8) or
-            (ip[3].toInt() and 0xFF)
+    fun ipv4BytesToInt(ip: ByteArray, offset: Int = 0): Int =
+        ((ip[offset].toInt() and 0xFF) shl 24) or
+            ((ip[offset + 1].toInt() and 0xFF) shl 16) or
+            ((ip[offset + 2].toInt() and 0xFF) shl 8) or
+            (ip[offset + 3].toInt() and 0xFF)
 
     /**
      * Builds a valid IPv4 + UDP response packet with computed IPv4 & UDP checksums.
@@ -152,17 +237,38 @@ object PacketParser {
         payload: ByteArray,
         payloadLength: Int = payload.size
     ): ByteArray {
+        val out = ByteArray(28 + payloadLength)
+        writeIpv4UdpPacketInto(out, srcIp, srcPort, dstIp, dstPort, payload, 0, payloadLength)
+        return out
+    }
+
+    /**
+     * Zero-allocation IPv4 + UDP packet writer. Returns total packet length written into [out].
+     */
+    fun writeIpv4UdpPacketInto(
+        out: ByteArray,
+        srcIp: ByteArray,
+        srcPort: Int,
+        dstIp: ByteArray,
+        dstPort: Int,
+        payload: ByteArray,
+        payloadOffset: Int = 0,
+        payloadLength: Int = payload.size
+    ): Int {
         val udpLen = 8 + payloadLength
         val totalLen = 20 + udpLen
-        val out = ByteArray(totalLen)
 
         // IPv4 header
         out[0] = 0x45.toByte()
+        out[1] = 0
         out[2] = ((totalLen ushr 8) and 0xFF).toByte()
         out[3] = (totalLen and 0xFF).toByte()
+        out[4] = 0; out[5] = 0
         out[6] = 0x40.toByte() // DF
+        out[7] = 0
         out[8] = 64.toByte() // TTL
         out[9] = PROTO_UDP.toByte()
+        out[10] = 0; out[11] = 0
         System.arraycopy(srcIp, 0, out, 12, 4)
         System.arraycopy(dstIp, 0, out, 16, 4)
 
@@ -173,8 +279,9 @@ object PacketParser {
         out[23] = (dstPort and 0xFF).toByte()
         out[24] = ((udpLen ushr 8) and 0xFF).toByte()
         out[25] = (udpLen and 0xFF).toByte()
+        out[26] = 0; out[27] = 0
         if (payloadLength > 0) {
-            System.arraycopy(payload, 0, out, 28, payloadLength)
+            System.arraycopy(payload, payloadOffset, out, 28, payloadLength)
         }
 
         val ipChecksum = internetChecksum(out, 0, 20)
@@ -186,7 +293,7 @@ object PacketParser {
         out[26] = ((udpChecksum ushr 8) and 0xFF).toByte()
         out[27] = (udpChecksum and 0xFF).toByte()
 
-        return out
+        return totalLen
     }
 
     /**
@@ -211,18 +318,43 @@ object PacketParser {
         payloadLength: Int = payload.size,
         windowSize: Int = 65535
     ): ByteArray {
+        val out = ByteArray(40 + payloadLength)
+        writeIpv4TcpPacketInto(out, srcIp, srcPort, dstIp, dstPort, seq, ack, flags, payload, payloadOffset, payloadLength, windowSize)
+        return out
+    }
+
+    /**
+     * Zero-allocation IPv4 + TCP packet writer. Returns total packet length written into [out].
+     */
+    fun writeIpv4TcpPacketInto(
+        out: ByteArray,
+        srcIp: ByteArray,
+        srcPort: Int,
+        dstIp: ByteArray,
+        dstPort: Int,
+        seq: Long,
+        ack: Long,
+        flags: Int,
+        payload: ByteArray = EMPTY_BYTES,
+        payloadOffset: Int = 0,
+        payloadLength: Int = 0,
+        windowSize: Int = 65535
+    ): Int {
         val tcpLen = 20 + payloadLength
         val totalLen = 20 + tcpLen
-        val out = ByteArray(totalLen)
         val win = windowSize.coerceIn(0, 65535)
 
         // IPv4 header
         out[0] = 0x45.toByte()
+        out[1] = 0
         out[2] = ((totalLen ushr 8) and 0xFF).toByte()
         out[3] = (totalLen and 0xFF).toByte()
+        out[4] = 0; out[5] = 0
         out[6] = 0x40.toByte()
+        out[7] = 0
         out[8] = 64.toByte()
         out[9] = PROTO_TCP.toByte()
+        out[10] = 0; out[11] = 0
         System.arraycopy(srcIp, 0, out, 12, 4)
         System.arraycopy(dstIp, 0, out, 16, 4)
 
@@ -243,6 +375,8 @@ object PacketParser {
         out[33] = (flags and 0x3F).toByte()
         out[34] = ((win ushr 8) and 0xFF).toByte()
         out[35] = (win and 0xFF).toByte()
+        out[36] = 0; out[37] = 0
+        out[38] = 0; out[39] = 0
         if (payloadLength > 0) {
             System.arraycopy(payload, payloadOffset, out, 40, payloadLength)
         }
@@ -255,7 +389,7 @@ object PacketParser {
         out[36] = ((tcpChecksum ushr 8) and 0xFF).toByte()
         out[37] = (tcpChecksum and 0xFF).toByte()
 
-        return out
+        return totalLen
     }
 
     data class TlsClientHelloInfo(
@@ -426,7 +560,9 @@ object PacketParser {
 
     /**
      * Returns the minimum TTL (in seconds) across answer records in a DNS response,
-     * clamped safely to [30, 300] seconds for battery-saving DNS caching.
+     * clamped safely to [30, 1800] seconds for battery-saving DNS caching.
+     * Empty NOERROR responses (e.g., unsupported HTTPS/SVCB qtype 65) are cached for 120s
+     * to stop browsers and Android from repeating identical unanswerable queries.
      */
     fun extractDnsCacheTtlSeconds(resp: ByteArray): Long {
         if (resp.size < 12) return 0L
@@ -434,7 +570,7 @@ object PacketParser {
         if (rcode != 0) return 0L // do not cache NXDOMAIN/SERVFAIL
         val qdCount = readU16(resp, 4)
         val anCount = readU16(resp, 6)
-        if (anCount <= 0) return 0L
+        if (anCount <= 0) return 120L
 
         var pos = 12
         for (q in 0 until qdCount) {
@@ -452,7 +588,7 @@ object PacketParser {
             pos += 10 + rdLen
             if (pos > resp.size) break
         }
-        return if (minTtl == Long.MAX_VALUE) 120L else minTtl.coerceIn(30L, 600L)
+        return if (minTtl == Long.MAX_VALUE) 120L else minTtl.coerceIn(30L, 1800L)
     }
 
     private fun skipDnsName(data: ByteArray, start: Int): Int? {
@@ -587,6 +723,98 @@ object PacketParser {
         val checksum = ipv6TransportChecksum(origDstIp, origSrcIp, PROTO_TCP, out, 40, 20)
         out[56] = ((checksum ushr 8) and 0xFF).toByte()
         out[57] = (checksum and 0xFF).toByte()
+        return out
+    }
+
+    /**
+     * Builds a stateless ICMPv4 Destination Unreachable / Port Unreachable (Type 3, Code 3, RFC 792)
+     * packet so apps attempting QUIC (UDP:443) fall back to TCP:443 immediately instead of retry-storming.
+     */
+    fun buildIcmpv4PortUnreachable(orig: ByteArray, origLength: Int): ByteArray? {
+        if (origLength < 28) return null
+        val version = (orig[0].toInt() ushr 4) and 0x0F
+        if (version != 4) return null
+        val ihl = (orig[0].toInt() and 0x0F) * 4
+        if (ihl < 20 || ihl + 8 > origLength) return null
+        if ((orig[9].toInt() and 0xFF) != PROTO_UDP) return null
+
+        val quotedLen = (ihl + 8).coerceAtMost(origLength)
+        val icmpLen = 8 + quotedLen
+        val totalLen = 20 + icmpLen
+        val out = ByteArray(totalLen)
+
+        // Outer IPv4 header: swap orig dst -> src, orig src -> dst
+        out[0] = 0x45.toByte()
+        out[2] = ((totalLen ushr 8) and 0xFF).toByte()
+        out[3] = (totalLen and 0xFF).toByte()
+        out[6] = 0x40.toByte()
+        out[8] = 64.toByte()
+        out[9] = PROTO_ICMP.toByte()
+        System.arraycopy(orig, 16, out, 12, 4) // new src = orig dst
+        System.arraycopy(orig, 12, out, 16, 4) // new dst = orig src
+
+        // ICMP header: Type 3 (Dest Unreachable), Code 3 (Port Unreachable)
+        out[20] = 3.toByte()
+        out[21] = 3.toByte()
+        System.arraycopy(orig, 0, out, 28, quotedLen)
+
+        val ipSum = internetChecksum(out, 0, 20)
+        out[10] = ((ipSum ushr 8) and 0xFF).toByte()
+        out[11] = (ipSum and 0xFF).toByte()
+
+        val icmpSum = internetChecksum(out, 20, icmpLen)
+        out[22] = ((icmpSum ushr 8) and 0xFF).toByte()
+        out[23] = (icmpSum and 0xFF).toByte()
+        return out
+    }
+
+    /**
+     * Builds a stateless ICMPv6 Destination Unreachable / Port Unreachable (Type 1, Code 4, RFC 4443)
+     * packet when IPv6 UDP enters the IPv4-only VPN TUN. Stops dual-stack apps from hammering the
+     * TUN with IPv6 QUIC/STUN retries while keeping ::/0 captured against WebRTC leaks.
+     */
+    fun buildIcmpv6PortUnreachableIfUdp(orig: ByteArray, origLength: Int): ByteArray? {
+        if (origLength < 48) return null
+        val version = (orig[0].toInt() ushr 4) and 0x0F
+        if (version != 6) return null
+        val nextHeader = orig[6].toInt() and 0xFF
+        if (nextHeader != PROTO_UDP) return null
+        // Never reply to multicast (ff00::/8) or unspecified (::) destinations
+        if ((orig[24].toInt() and 0xFF) == 0xFF) return null
+        var dstAllZero = true
+        for (i in 24 until 40) {
+            if (orig[i] != 0.toByte()) {
+                dstAllZero = false
+                break
+            }
+        }
+        if (dstAllZero) return null
+
+        val quotedLen = origLength.coerceAtMost(1232) // keeps total IPv6 packet <= 1280 MTU
+        val icmpLen = 8 + quotedLen
+        val totalLen = 40 + icmpLen
+        val out = ByteArray(totalLen)
+
+        val origSrcIp = orig.copyOfRange(8, 24)
+        val origDstIp = orig.copyOfRange(24, 40)
+
+        // Outer IPv6 header
+        out[0] = 0x60.toByte()
+        out[4] = ((icmpLen ushr 8) and 0xFF).toByte()
+        out[5] = (icmpLen and 0xFF).toByte()
+        out[6] = PROTO_ICMPV6.toByte()
+        out[7] = 64.toByte()
+        System.arraycopy(origDstIp, 0, out, 8, 16)
+        System.arraycopy(origSrcIp, 0, out, 24, 16)
+
+        // ICMPv6 header: Type 1 (Dest Unreachable), Code 4 (Port Unreachable)
+        out[40] = 1.toByte()
+        out[41] = 4.toByte()
+        System.arraycopy(orig, 0, out, 48, quotedLen)
+
+        val checksum = ipv6TransportChecksum(origDstIp, origSrcIp, PROTO_ICMPV6, out, 40, icmpLen)
+        out[42] = ((checksum ushr 8) and 0xFF).toByte()
+        out[43] = (checksum and 0xFF).toByte()
         return out
     }
 

@@ -626,11 +626,26 @@ object TrustTunnelProtocolClient {
         )
         SSLContext.getInstance("TLS").apply {
             init(null, trustAll, SecureRandom())
+            configureTlsSessionCache(this)
         }.socketFactory
     }
 
     private val defaultSocketFactory: SSLSocketFactory by lazy {
-        SSLSocketFactory.getDefault() as SSLSocketFactory
+        runCatching {
+            SSLContext.getInstance("TLS").apply {
+                init(null, null, SecureRandom())
+                configureTlsSessionCache(this)
+            }.socketFactory
+        }.getOrElse { SSLSocketFactory.getDefault() as SSLSocketFactory }
+    }
+
+    private fun configureTlsSessionCache(ctx: SSLContext) {
+        runCatching {
+            ctx.clientSessionContext?.apply {
+                sessionCacheSize = 64
+                sessionTimeout = 3600
+            }
+        }
     }
 
     private val pinnedFactoryCache = java.util.concurrent.ConcurrentHashMap<String, SSLSocketFactory>()
@@ -656,6 +671,7 @@ object TrustTunnelProtocolClient {
                 tmf.init(ks)
                 SSLContext.getInstance("TLS").apply {
                     init(null, tmf.trustManagers, SecureRandom())
+                    configureTlsSessionCache(this)
                 }.socketFactory
             }.getOrDefault(defaultSocketFactory)
         }
@@ -723,7 +739,8 @@ object TrustTunnelProtocolClient {
     }
 
     /**
-     * Opens a protected TrustTunnel TCP stream (auto-negotiates HTTP/2 h2 or HTTP/1.1).
+     * Opens a protected TrustTunnel TCP stream (multiplexes HTTP/2 h2 streams over persistent
+     * pooled connections, falling back transparently to dedicated h2 or HTTP/1.1 CONNECT).
      */
     fun openTcpTunnel(
         profile: TrustTunnelProfile,
@@ -731,8 +748,52 @@ object TrustTunnelProtocolClient {
         dstPort: Int,
         protectSocket: ((Socket) -> Boolean)? = null,
         ipv4Only: Boolean = false,
-        readTimeoutMs: Int = DEFAULT_STREAM_READ_TIMEOUT_MS
+        readTimeoutMs: Int = DEFAULT_STREAM_READ_TIMEOUT_MS,
+        poolScopeKey: String? = if (protectSocket != null) "vpn" else "proxy"
     ): TunnelStream {
+        val authority = formatAuthority(dstHost, dstPort)
+        val authHeader = buildProxyAuthHeader(profile)
+        val padding = if (profile.usePadding) randomPadding(16, 40) else null
+
+        if (poolScopeKey != null) {
+            try {
+                val pooled = Http2ConnectionPool.openConnectStream(
+                    scopeKey = poolScopeKey,
+                    profile = profile,
+                    authority = authority,
+                    authHeader = authHeader,
+                    paddingHeader = padding,
+                    protectSocket = protectSocket,
+                    ipv4Only = ipv4Only,
+                    readTimeoutMs = readTimeoutMs,
+                    socketOpener = {
+                        openTlsSocket(
+                            profile = profile,
+                            protectSocket = protectSocket,
+                            connectTimeoutMs = 8_000,
+                            readTimeoutMs = HANDSHAKE_READ_TIMEOUT_MS,
+                            ipv4Only = ipv4Only
+                        )
+                    }
+                )
+                if (pooled != null) return pooled
+            } catch (nonH2: Http2ConnectionPool.NonH2NegotiatedException) {
+                val sslSocket = nonH2.socket
+                return try {
+                    val statusLine = sendHttp1ConnectHandshake(sslSocket, authority, authHeader, padding)
+                    if (!statusLine.contains(" 200 ") && !statusLine.endsWith(" 200")) {
+                        sslSocket.close()
+                        throw IOException("TrustTunnel http/1.1 CONNECT $authority -> $statusLine")
+                    }
+                    sslSocket.soTimeout = readTimeoutMs
+                    SocketTunnelStream(sslSocket)
+                } catch (e: Exception) {
+                    runCatching { sslSocket.close() }
+                    throw e
+                }
+            }
+        }
+
         val sslSocket = openTlsSocket(
             profile = profile,
             protectSocket = protectSocket,
@@ -741,9 +802,6 @@ object TrustTunnelProtocolClient {
             ipv4Only = ipv4Only
         )
         val alpn = sslSocket.applicationProtocol.orEmpty()
-        val authority = formatAuthority(dstHost, dstPort)
-        val authHeader = buildProxyAuthHeader(profile)
-        val padding = if (profile.usePadding) randomPadding(16, 40) else null
 
         return try {
             if (alpn == "h2") {

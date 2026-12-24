@@ -26,7 +26,6 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
@@ -42,7 +41,6 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
-import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 
@@ -54,11 +52,8 @@ import java.util.concurrent.atomic.AtomicInteger
 class LocalProxyService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val relayThreadId = AtomicInteger(0)
-    private val relayExecutor = Executors.newCachedThreadPool { runnable ->
-        Thread(runnable, "tt-proxy-relay-${relayThreadId.incrementAndGet()}").apply { isDaemon = true }
-    }
-    private val relayDispatcher = relayExecutor.asCoroutineDispatcher()
+    @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
+    private val relayDispatcher = Dispatchers.IO.limitedParallelism(128)
     private val running = AtomicBoolean(false)
     private var socksServer: ServerSocket? = null
     private var httpServer: ServerSocket? = null
@@ -374,6 +369,7 @@ class LocalProxyService : Service() {
         httpServer = null
         activeClients.forEach { runCatching { it.close() } }
         activeClients.clear()
+        Http2ConnectionPool.closeScope("proxy")
         activeCount.set(0)
         VpnRuntimeBus.setActiveTcpFlows(0)
         lastNotifTitle = null
@@ -398,7 +394,6 @@ class LocalProxyService : Service() {
     override fun onDestroy() {
         stopProxy()
         scope.cancel()
-        relayExecutor.shutdown()
         super.onDestroy()
     }
 
