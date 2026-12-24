@@ -349,6 +349,13 @@
     <string name="cd_open_releases_page">Open GitHub releases page</string>
     <string name="about_repo_link_title">TrustRoute on GitHub</string>
     <string name="about_repo_link_url">https://github.com/MOROZteam/TrustRoute</string>
+    <string name="settings_section_updates">Updates</string>
+    <string name="settings_auto_update_title">Check for updates automatically</string>
+    <string name="settings_auto_update_subtitle">Check GitHub releases when the app opens</string>
+    <string name="update_banner_download">Download</string>
+    <string name="update_banner_details">Details</string>
+    <string name="cd_dismiss_update_banner">Dismiss update notice</string>
+    <string name="update_auto_check_off_hint">Automatic update checks are disabled</string>
 
     <!-- Changelog -->
     <string name="more_changelog_title">Changelog</string>

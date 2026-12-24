@@ -101,10 +101,13 @@ import com.example.ui.components.ConsoleCard
 import com.example.ui.components.LanguageMenuButton
 import com.example.ui.components.MonoChip
 import com.example.ui.components.QrScannerDialog
+import com.example.ui.components.UpdateBannerPlate
 import com.example.ui.components.displayRuleName
 import com.example.ui.components.formatBytes
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.LocalRouteColors
+import com.example.update.AppUpdateState
+import com.example.update.GitHubReleaseInfo
 import com.example.vpn.EndpointProbeResult
 import com.example.vpn.LiveConnectionLog
 import com.example.vpn.LocalProxyConfig
@@ -120,6 +123,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 @Composable
 fun VpnScreen(
@@ -148,7 +152,16 @@ fun VpnScreen(
     onOpenLogSettings: () -> Unit,
     onClearLogs: () -> Unit,
     onCreateRuleFromLog: (RoutingRule) -> Unit,
-    onNotify: (String) -> Unit
+    onNotify: (String) -> Unit,
+    updateState: AppUpdateState,
+    updateDownloadBytesRead: Long,
+    updateDownloadTotalBytes: Long,
+    updateBannerDismissed: Boolean,
+    onDownloadUpdate: (GitHubReleaseInfo) -> Unit,
+    onCancelUpdateDownload: (GitHubReleaseInfo) -> Unit,
+    onInstallUpdate: (File, GitHubReleaseInfo) -> Unit,
+    onOpenUpdateDetails: () -> Unit,
+    onDismissUpdateBanner: () -> Unit
 ) {
     val routeColors = LocalRouteColors.current
     val context = LocalContext.current
@@ -243,44 +256,60 @@ fun VpnScreen(
         verticalArrangement = Arrangement.spacedBy(12.dp),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        // Header
+        // Header (+ unobtrusive update banner with zero gap when hidden)
         item {
-            Row(
+            Column(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .widthIn(max = 840.dp),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.SpaceBetween
+                    .widthIn(max = 840.dp)
             ) {
-                Column(modifier = Modifier.weight(1f)) {
-                    Text(
-                        text = stringResource(R.string.vpn_header_title),
-                        style = MaterialTheme.typography.headlineMedium
-                    )
-                    Text(
-                        text = stringResource(
-                            if (operatingMode == OperatingMode.VPN) R.string.vpn_header_subtitle_vpn
-                            else R.string.vpn_header_subtitle_proxy
-                        ),
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis
-                    )
-                }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    LanguageMenuButton(
-                        currentLanguage = appLanguage,
-                        onSelectLanguage = onSelectLanguage,
-                        modifier = Modifier.testTag("language_menu_button")
-                    )
-                    IconButton(onClick = onToggleTheme) {
-                        Icon(
-                            if (darkTheme) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
-                            contentDescription = stringResource(R.string.cd_toggle_theme)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.vpn_header_title),
+                            style = MaterialTheme.typography.headlineMedium
+                        )
+                        Text(
+                            text = stringResource(
+                                if (operatingMode == OperatingMode.VPN) R.string.vpn_header_subtitle_vpn
+                                else R.string.vpn_header_subtitle_proxy
+                            ),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
                         )
                     }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        LanguageMenuButton(
+                            currentLanguage = appLanguage,
+                            onSelectLanguage = onSelectLanguage,
+                            modifier = Modifier.testTag("language_menu_button")
+                        )
+                        IconButton(onClick = onToggleTheme) {
+                            Icon(
+                                if (darkTheme) Icons.Rounded.LightMode else Icons.Rounded.DarkMode,
+                                contentDescription = stringResource(R.string.cd_toggle_theme)
+                            )
+                        }
+                    }
                 }
+                UpdateBannerPlate(
+                    state = updateState,
+                    downloadBytesRead = updateDownloadBytesRead,
+                    downloadTotalBytes = updateDownloadTotalBytes,
+                    dismissed = updateBannerDismissed,
+                    onDownload = onDownloadUpdate,
+                    onCancelDownload = onCancelUpdateDownload,
+                    onInstall = onInstallUpdate,
+                    onOpenDetails = onOpenUpdateDetails,
+                    onDismiss = onDismissUpdateBanner,
+                    modifier = Modifier.padding(top = 8.dp)
+                )
             }
         }
 

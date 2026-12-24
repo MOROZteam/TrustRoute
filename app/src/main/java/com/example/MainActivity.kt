@@ -79,10 +79,13 @@ import com.example.ui.screens.RulesScreen
 import com.example.ui.screens.TesterScreen
 import com.example.ui.screens.VpnScreen
 import com.example.ui.theme.TrustRouteTheme
+import com.example.update.AppUpdateManager
+import com.example.update.GitHubReleaseInfo
 import com.example.vpn.OperatingMode
 import com.example.vpn.TrustTunnelProfile
 import com.example.vpn.VpnConnectionState
 import com.example.vpn.VpnRuntimeBus
+import java.io.File
 
 private data class NavItem(
     val destination: AppDestination,
@@ -184,6 +187,12 @@ private fun TrustRouteApp(
     val snackbarMessage by vm.snackbarMessage.collectAsStateWithLifecycle()
     val pendingDraft by vm.pendingRuleDraft.collectAsStateWithLifecycle()
     val showMissingGeoPrompt by vm.showMissingGeoPrompt.collectAsStateWithLifecycle()
+    val autoCheckUpdates by vm.autoCheckUpdates.collectAsStateWithLifecycle()
+    val updateState by vm.updateState.collectAsStateWithLifecycle()
+    val updateDownloadBytesRead by vm.updateDownloadBytesRead.collectAsStateWithLifecycle()
+    val updateDownloadTotalBytes by vm.updateDownloadTotalBytes.collectAsStateWithLifecycle()
+    val updateBannerDismissed by vm.updateBannerDismissed.collectAsStateWithLifecycle()
+    val pendingApkInstall by vm.pendingApkInstall.collectAsStateWithLifecycle()
 
     var currentDest by rememberSaveable { mutableStateOf(AppDestination.VPN) }
     var editingRule by remember { mutableStateOf<RoutingRule?>(null) }
@@ -195,7 +204,48 @@ private fun TrustRouteApp(
     var showLogSettings by remember { mutableStateOf(false) }
     var showChangelog by remember { mutableStateOf(false) }
     var showAbout by remember { mutableStateOf(false) }
+    var pendingInstallFile by remember { mutableStateOf<File?>(null) }
+    var pendingInstallRelease by remember { mutableStateOf<GitHubReleaseInfo?>(null) }
+    var pendingPermissionHint by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
+
+    val installPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) {
+        val file = pendingInstallFile
+        val rel = pendingInstallRelease
+        if (file != null && file.exists() && AppUpdateManager.canInstallPackages(context)) {
+            pendingPermissionHint = false
+            pendingInstallFile = null
+            pendingInstallRelease = null
+            AppUpdateManager.launchApkInstaller(context, file).onFailure { err ->
+                val msg = err.localizedMessage ?: err::class.java.simpleName
+                vm.reportUpdateInstallError(context.getString(R.string.update_err_install, msg), rel)
+            }
+        }
+    }
+
+    fun startApkInstallFlow(apkFile: File, release: GitHubReleaseInfo) {
+        if (!AppUpdateManager.canInstallPackages(context)) {
+            pendingInstallFile = apkFile
+            pendingInstallRelease = release
+            pendingPermissionHint = true
+            runCatching {
+                installPermissionLauncher.launch(AppUpdateManager.buildUnknownSourcesSettingsIntent(context))
+            }.onFailure { err ->
+                val msg = err.localizedMessage ?: err::class.java.simpleName
+                vm.reportUpdateInstallError(context.getString(R.string.update_err_install, msg), release)
+            }
+            return
+        }
+        pendingPermissionHint = false
+        pendingInstallFile = null
+        pendingInstallRelease = null
+        AppUpdateManager.launchApkInstaller(context, apkFile).onFailure { err ->
+            val msg = err.localizedMessage ?: err::class.java.simpleName
+            vm.reportUpdateInstallError(context.getString(R.string.update_err_install, msg), release)
+        }
+    }
 
     val vpnDeniedMsg = stringResource(R.string.snackbar_vpn_denied)
     val addServerMsg = stringResource(R.string.snackbar_add_server_first)
@@ -266,6 +316,12 @@ private fun TrustRouteApp(
         editingRule = draft
         showRuleEditor = true
         vm.consumePendingRuleDraft()
+    }
+
+    LaunchedEffect(pendingApkInstall) {
+        val (apkFile, release) = pendingApkInstall ?: return@LaunchedEffect
+        vm.consumePendingApkInstall()
+        startApkInstallFlow(apkFile, release)
     }
 
     if (currentDest != AppDestination.VPN) {
@@ -402,7 +458,16 @@ private fun TrustRouteApp(
                             onOpenLogSettings = { showLogSettings = true },
                             onClearLogs = vm::clearLiveLogs,
                             onCreateRuleFromLog = vm::requestCreateRuleDraft,
-                            onNotify = vm::requestSnackbar
+                            onNotify = vm::requestSnackbar,
+                            updateState = updateState,
+                            updateDownloadBytesRead = updateDownloadBytesRead,
+                            updateDownloadTotalBytes = updateDownloadTotalBytes,
+                            updateBannerDismissed = updateBannerDismissed,
+                            onDownloadUpdate = vm::startUpdateDownload,
+                            onCancelUpdateDownload = vm::cancelUpdateDownload,
+                            onInstallUpdate = ::startApkInstallFlow,
+                            onOpenUpdateDetails = { showAbout = true },
+                            onDismissUpdateBanner = vm::dismissUpdateBanner
                         )
 
                         AppDestination.RULES -> RulesScreen(
@@ -520,10 +585,12 @@ private fun TrustRouteApp(
                 operatingMode = operatingMode,
                 appLanguage = appLanguage,
                 darkTheme = darkTheme,
+                autoCheckUpdates = autoCheckUpdates,
                 onDisableIpv6Change = vm::setDisableIpv6,
                 onOperatingModeChange = vm::setOperatingMode,
                 onSelectLanguage = vm::setAppLanguage,
                 onToggleTheme = vm::toggleTheme,
+                onAutoCheckUpdatesChange = vm::setAutoCheckUpdates,
                 onDismiss = { showGeneralSettings = false }
             )
         }
@@ -545,7 +612,19 @@ private fun TrustRouteApp(
         }
 
         if (showAbout) {
-            AboutSheet(onDismiss = { showAbout = false })
+            AboutSheet(
+                updateState = updateState,
+                downloadBytesRead = updateDownloadBytesRead,
+                downloadTotalBytes = updateDownloadTotalBytes,
+                autoCheckUpdates = autoCheckUpdates,
+                pendingPermissionHint = pendingPermissionHint,
+                onAutoCheckUpdatesChange = vm::setAutoCheckUpdates,
+                onCheckUpdate = { vm.checkForUpdates(force = true) },
+                onDownloadUpdate = vm::startUpdateDownload,
+                onCancelDownload = vm::cancelUpdateDownload,
+                onInstallApk = ::startApkInstallFlow,
+                onDismiss = { showAbout = false }
+            )
         }
 
         if (showMissingGeoPrompt) {

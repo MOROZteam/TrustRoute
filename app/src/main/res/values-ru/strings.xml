@@ -349,6 +349,13 @@
     <string name="cd_open_releases_page">Открыть страницу релизов GitHub</string>
     <string name="about_repo_link_title">TrustRoute на GitHub</string>
     <string name="about_repo_link_url">https://github.com/MOROZteam/TrustRoute</string>
+    <string name="settings_section_updates">Обновления</string>
+    <string name="settings_auto_update_title">Автопроверка обновлений</string>
+    <string name="settings_auto_update_subtitle">Проверять релизы на GitHub при запуске</string>
+    <string name="update_banner_download">Скачать</string>
+    <string name="update_banner_details">Подробнее</string>
+    <string name="cd_dismiss_update_banner">Скрыть уведомление об обновлении</string>
+    <string name="update_auto_check_off_hint">Автоматическая проверка обновлений отключена</string>
 
     <!-- История изменений -->
     <string name="more_changelog_title">История изменений</string>

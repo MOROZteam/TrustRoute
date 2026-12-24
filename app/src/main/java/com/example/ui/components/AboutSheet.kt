@@ -31,6 +31,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
@@ -50,10 +51,23 @@ import com.example.R
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.LocalRouteColors
 import com.example.update.AppUpdateManager
+import com.example.update.AppUpdateState
+import com.example.update.GitHubReleaseInfo
+import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun AboutSheet(
+    updateState: AppUpdateState,
+    downloadBytesRead: Long,
+    downloadTotalBytes: Long,
+    autoCheckUpdates: Boolean,
+    pendingPermissionHint: Boolean,
+    onAutoCheckUpdatesChange: (Boolean) -> Unit,
+    onCheckUpdate: () -> Unit,
+    onDownloadUpdate: (GitHubReleaseInfo) -> Unit,
+    onCancelDownload: (GitHubReleaseInfo) -> Unit,
+    onInstallApk: (File, GitHubReleaseInfo) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -163,7 +177,50 @@ fun AboutSheet(
 
             AboutSectionLabel(text = stringResource(R.string.about_section_updates))
             Spacer(modifier = Modifier.height(8.dp))
-            GitHubUpdateCard(appVersion = appVersion)
+            GitHubUpdateCard(
+                state = updateState,
+                downloadBytesRead = downloadBytesRead,
+                downloadTotalBytes = downloadTotalBytes,
+                autoCheckEnabled = autoCheckUpdates,
+                pendingPermissionHint = pendingPermissionHint,
+                onCheck = onCheckUpdate,
+                onDownload = onDownloadUpdate,
+                onCancelDownload = onCancelDownload,
+                onInstall = onInstallApk
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                shape = RoundedCornerShape(14.dp),
+                color = MaterialTheme.colorScheme.surfaceContainer,
+                border = BorderStroke(1.dp, routeColors.borderSubtle)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.settings_auto_update_title),
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            text = stringResource(R.string.settings_auto_update_subtitle),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(10.dp))
+                    Switch(
+                        checked = autoCheckUpdates,
+                        onCheckedChange = onAutoCheckUpdatesChange,
+                        modifier = Modifier.testTag("about_auto_update_switch")
+                    )
+                }
+            }
 
             Spacer(modifier = Modifier.height(16.dp))
 

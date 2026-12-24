@@ -28,6 +28,9 @@ import com.example.engine.RouteAction
 import com.example.engine.RouteProtocol
 import com.example.engine.RoutingEngine
 import com.example.engine.RoutingRule
+import com.example.update.AppUpdateManager
+import com.example.update.AppUpdateState
+import com.example.update.GitHubReleaseInfo
 import com.example.vpn.EndpointProbeResult
 import com.example.vpn.LiveConnectionLog
 import com.example.vpn.LocalProxyConfig
@@ -53,6 +56,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import java.io.File
 
 enum class AppDestination(val route: String) {
     VPN("vpn"),
@@ -195,6 +199,28 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _showMissingGeoPrompt = MutableStateFlow(false)
     val showMissingGeoPrompt: StateFlow<Boolean> = _showMissingGeoPrompt.asStateFlow()
 
+    private val _autoCheckUpdates = MutableStateFlow(prefs.getBoolean("auto_check_updates", true))
+    val autoCheckUpdates: StateFlow<Boolean> = _autoCheckUpdates.asStateFlow()
+
+    private val _updateState = MutableStateFlow<AppUpdateState>(AppUpdateState.Idle)
+    val updateState: StateFlow<AppUpdateState> = _updateState.asStateFlow()
+
+    private val _updateDownloadBytesRead = MutableStateFlow(0L)
+    val updateDownloadBytesRead: StateFlow<Long> = _updateDownloadBytesRead.asStateFlow()
+
+    private val _updateDownloadTotalBytes = MutableStateFlow(-1L)
+    val updateDownloadTotalBytes: StateFlow<Long> = _updateDownloadTotalBytes.asStateFlow()
+
+    private val _updateBannerDismissed = MutableStateFlow(false)
+    val updateBannerDismissed: StateFlow<Boolean> = _updateBannerDismissed.asStateFlow()
+
+    private val _pendingApkInstall = MutableStateFlow<Pair<File, GitHubReleaseInfo>?>(null)
+    val pendingApkInstall: StateFlow<Pair<File, GitHubReleaseInfo>?> = _pendingApkInstall.asStateFlow()
+
+    val appVersion: String = AppUpdateManager.readAppVersion(application)
+
+    private var updateJob: Job? = null
+    private var startupUpdateChecked = false
     private var rebuildJob: Job? = null
 
     @Volatile
@@ -248,6 +274,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val active = list.firstOrNull { it.isActive } ?: list.firstOrNull()
                 VpnRuntimeBus.activeProfile = active?.toDomain()
             }
+        }
+
+        if (_autoCheckUpdates.value) {
+            checkForUpdates(force = false)
         }
     }
 
@@ -759,6 +789,97 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             rebuildEngine()
             _snackbarMessage.value = s(R.string.msg_asset_deleted, type.fileName)
         }
+    }
+
+    // ---- App Updates ----
+
+    fun setAutoCheckUpdates(enabled: Boolean) {
+        _autoCheckUpdates.value = enabled
+        prefs.edit().putBoolean("auto_check_updates", enabled).apply()
+        if (!enabled) {
+            val current = _updateState.value
+            if (current is AppUpdateState.UpdateAvailable) {
+                _updateBannerDismissed.value = true
+            }
+        } else if (_updateState.value is AppUpdateState.Idle) {
+            checkForUpdates(force = false)
+        }
+    }
+
+    fun checkForUpdates(force: Boolean = true) {
+        if (!force && (!_autoCheckUpdates.value || startupUpdateChecked)) return
+        val current = _updateState.value
+        if (current is AppUpdateState.Downloading || current is AppUpdateState.ReadyToInstall) return
+        startupUpdateChecked = true
+        updateJob?.cancel()
+        _updateState.value = AppUpdateState.Checking
+        updateJob = viewModelScope.launch {
+            val result = AppUpdateManager.checkForUpdate(getApplication(), appVersion)
+            _updateState.value = result
+            if (result is AppUpdateState.UpdateAvailable) {
+                _updateBannerDismissed.value = false
+            }
+        }
+    }
+
+    fun startUpdateDownload(release: GitHubReleaseInfo) {
+        updateJob?.cancel()
+        val total = release.apkAsset?.sizeBytes ?: -1L
+        _updateDownloadBytesRead.value = 0L
+        _updateDownloadTotalBytes.value = total
+        _updateBannerDismissed.value = false
+        _updateState.value = AppUpdateState.Downloading(
+            release = release,
+            bytesRead = 0L,
+            totalBytes = total
+        )
+        updateJob = viewModelScope.launch {
+            val result = AppUpdateManager.downloadUpdateApk(
+                context = getApplication(),
+                release = release,
+                onProgress = { read, totalBytes ->
+                    withContext(Dispatchers.Main.immediate) {
+                        _updateDownloadBytesRead.value = read
+                        _updateDownloadTotalBytes.value = totalBytes
+                    }
+                }
+            )
+            result.onSuccess { file ->
+                _updateState.value = AppUpdateState.ReadyToInstall(release = release, apkFile = file)
+                _pendingApkInstall.value = file to release
+            }.onFailure { err ->
+                _updateState.value = AppUpdateState.Error(
+                    message = err.localizedMessage?.takeIf { it.isNotBlank() }
+                        ?: s(R.string.update_err_network),
+                    release = release
+                )
+            }
+        }
+    }
+
+    fun cancelUpdateDownload(release: GitHubReleaseInfo) {
+        updateJob?.cancel()
+        _updateDownloadBytesRead.value = 0L
+        _updateDownloadTotalBytes.value = -1L
+        _updateState.value = AppUpdateState.UpdateAvailable(
+            currentVersion = appVersion,
+            release = release
+        )
+    }
+
+    fun dismissUpdateBanner() {
+        _updateBannerDismissed.value = true
+    }
+
+    fun reportUpdateInstallError(message: String, release: GitHubReleaseInfo?) {
+        _updateState.value = AppUpdateState.Error(
+            message = message,
+            release = release
+        )
+    }
+
+    fun consumePendingApkInstall() {
+        _pendingApkInstall.value = null
     }
 
     fun requestSnackbar(message: String) {

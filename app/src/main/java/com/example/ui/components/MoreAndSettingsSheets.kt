@@ -475,10 +475,12 @@ fun GeneralSettingsSheet(
     operatingMode: OperatingMode,
     appLanguage: AppLanguage,
     darkTheme: Boolean,
+    autoCheckUpdates: Boolean,
     onDisableIpv6Change: (Boolean) -> Unit,
     onOperatingModeChange: (OperatingMode) -> Unit,
     onSelectLanguage: (AppLanguage) -> Unit,
     onToggleTheme: () -> Unit,
+    onAutoCheckUpdatesChange: (Boolean) -> Unit,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -639,6 +641,41 @@ fun GeneralSettingsSheet(
                     checked = darkTheme,
                     onCheckedChange = { onToggleTheme() },
                     modifier = Modifier.testTag("settings_dark_theme_switch")
+                )
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+            HorizontalDivider(color = LocalRouteColors.current.borderSubtle.copy(alpha = 0.5f))
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // Updates section
+            Text(
+                text = stringResource(R.string.settings_section_updates),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.settings_auto_update_title),
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    Text(
+                        text = stringResource(R.string.settings_auto_update_subtitle),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = autoCheckUpdates,
+                    onCheckedChange = onAutoCheckUpdatesChange,
+                    modifier = Modifier.testTag("settings_auto_update_switch")
                 )
             }
 
