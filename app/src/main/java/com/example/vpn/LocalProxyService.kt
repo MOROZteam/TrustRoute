@@ -587,14 +587,19 @@ class LocalProxyService : Service() {
             Triple(hostPort.first, hostPort.second, null)
         } else {
             val parsed = parseAbsoluteHttpUri(targetUri, lines) ?: return
+            val isUpgrade = lines.any { it.startsWith("Upgrade:", ignoreCase = true) }
             val rebuilt = buildString {
                 append(method).append(' ').append(parsed.third).append(' ').append(version).append("\r\n")
                 for (i in 1 until lines.size) {
                     val line = lines[i]
                     if (line.startsWith("Proxy-Connection:", ignoreCase = true) ||
-                        line.startsWith("Proxy-Authorization:", ignoreCase = true)
+                        line.startsWith("Proxy-Authorization:", ignoreCase = true) ||
+                        (!isUpgrade && line.startsWith("Connection:", ignoreCase = true))
                     ) continue
                     append(line).append("\r\n")
+                }
+                if (!isUpgrade) {
+                    append("Connection: close\r\n")
                 }
                 append("\r\n")
             }.toByteArray(StandardCharsets.ISO_8859_1)

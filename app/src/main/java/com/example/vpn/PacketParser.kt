@@ -517,6 +517,20 @@ object PacketParser {
         extractTlsClientHelloInfo(data, offset, length).sni
 
     /**
+     * If [data] begins with a TLS Handshake (0x16 0x03xx) ClientHello (0x01) record,
+     * returns the total expected byte length (5 + recordPayloadLen). Returns 0 otherwise.
+     */
+    fun expectedTlsClientHelloLength(data: ByteArray, offset: Int = 0, length: Int = data.size - offset): Int {
+        if (length < 6 || offset < 0 || offset + length > data.size) return 0
+        if ((data[offset].toInt() and 0xFF) != 0x16) return 0
+        if ((data[offset + 1].toInt() and 0xFF) != 0x03) return 0
+        if ((data[offset + 5].toInt() and 0xFF) != 0x01) return 0
+        val recLen = ((data[offset + 3].toInt() and 0xFF) shl 8) or (data[offset + 4].toInt() and 0xFF)
+        if (recLen <= 0 || recLen > 16_384) return 0
+        return 5 + recLen
+    }
+
+    /**
      * Parses TLS ClientHello extensions to extract SNI (0x0000) and detect
      * Encrypted Client Hello / ECH (0xFE0D), where the outer SNI is only a cover host.
      */

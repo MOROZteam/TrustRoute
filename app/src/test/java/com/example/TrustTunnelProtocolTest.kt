@@ -923,4 +923,38 @@ class TrustTunnelProtocolTest {
             serverThread.join(1_000)
         }
     }
+
+    @Test
+    fun http400FixesRetryableStatusTrailingDotAndSplitClientHello() {
+        // 1. Trailing dot stripped on hostnames
+        assertEquals("example.com", TrustTunnelProtocolClient.normalizeConnectHost("example.com."))
+        assertEquals("example.com:443", TrustTunnelProtocolClient.formatAuthority("example.com.", 443))
+
+        // 2. isRetryableConnectError matches both h2 and HTTP/1.1/1.0 40x/50x and RST_STREAM
+        assertTrue(TrustTunnelProtocolClient.isRetryableConnectError(java.io.IOException("TrustTunnel h2 CONNECT example.com:443 -> 400")))
+        assertTrue(TrustTunnelProtocolClient.isRetryableConnectError(java.io.IOException("TrustTunnel h2 CONNECT example.com:443 -> 502")))
+        assertTrue(TrustTunnelProtocolClient.isRetryableConnectError(java.io.IOException("TrustTunnel http/1.1 CONNECT example.com:443 -> HTTP/1.1 400 Bad Request")))
+        assertTrue(TrustTunnelProtocolClient.isRetryableConnectError(java.io.IOException("TrustTunnel http/1.1 CONNECT example.com:443 -> HTTP/1.1 502 Bad Gateway")))
+        assertTrue(TrustTunnelProtocolClient.isRetryableConnectError(java.io.IOException("TrustTunnel http/1.1 CONNECT example.com:443 -> HTTP/1.0 404 Not Found")))
+        assertTrue(TrustTunnelProtocolClient.isRetryableConnectError(java.io.IOException("HTTP/2 RST_STREAM (code 0)")))
+        assertFalse(TrustTunnelProtocolClient.isRetryableConnectError(java.io.IOException("Connection timed out")))
+        assertFalse(TrustTunnelProtocolClient.isRetryableConnectError(java.io.IOException("TrustTunnel http/1.1 CONNECT example.com:443 -> HTTP/1.1 200 OK")))
+
+        // 3. expectedTlsClientHelloLength detects truncated post-quantum ClientHello records
+        val splitHello = ByteArray(1360).apply {
+            this[0] = 0x16.toByte() // Handshake
+            this[1] = 0x03.toByte() // TLS 1.x
+            this[2] = 0x01.toByte()
+            // record length = 1800 (0x0708)
+            this[3] = 0x07.toByte()
+            this[4] = 0x08.toByte()
+            this[5] = 0x01.toByte() // ClientHello
+        }
+        assertEquals(1805, PacketParser.expectedTlsClientHelloLength(splitHello))
+
+        val plainHttp = "GET / HTTP/1.1\r\nHost: example.com\r\n\r\n".toByteArray(Charsets.US_ASCII)
+        assertEquals(0, PacketParser.expectedTlsClientHelloLength(plainHttp))
+        assertEquals(0, PacketParser.expectedTlsClientHelloLength(ByteArray(3)))
+    }
 }
+

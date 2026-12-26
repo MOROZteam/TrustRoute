@@ -38,6 +38,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeoutOrNull
 import java.io.DataInputStream
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -1012,6 +1013,9 @@ class TrustTunnelVpnService : VpnService() {
         private var clientFinPending = false
         private val outOfOrder = TreeMap<Long, ByteArray> { a, b -> PacketParser.seqCompare(a, b) }
         private val bufferedBeforeConnect = ArrayList<ByteArray>()
+        private var bufferedBeforeConnectBytes = 0
+        private var expectedTlsHelloBytes = 0
+        private var tlsHelloCompleteSignal: CompletableDeferred<Unit>? = null
         private val writeChannel = Channel<WriteCommand>(capacity = Channel.UNLIMITED)
         private val queuedWriteBytes = AtomicLong(0L)
         private val ctrlPktBuf = ByteArray(44)
@@ -1080,15 +1084,17 @@ class TrustTunnelVpnService : VpnService() {
 
         fun onClientData(payload: ByteArray, seq: Long, hasFin: Boolean) {
             if (closed.get()) return
-            var firstConnectPayload: ByteArray? = null
-            val orderedChunks = ArrayList<ByteArray>()
-            var shouldHalfClose = false
+            var startConnect = false
+            var waitSignal: CompletableDeferred<Unit>? = null
+            var signalToComplete: CompletableDeferred<Unit>? = null
             val ackToSend: Long
 
             var deferredAck: Long? = null
-            var deferredHalfClose = false
 
             synchronized(stateLock) {
+                val orderedChunks = ArrayList<ByteArray>(2)
+                var shouldHalfClose = false
+                var deferredHalfClose = false
                 val cmp = PacketParser.seqCompare(seq, clientNextSeq)
                 if (cmp < 0) {
                     // Retransmit or partial overlap: trim already-accepted prefix
@@ -1101,6 +1107,9 @@ class TrustTunnelVpnService : VpnService() {
                             deferredAck = clientNextSeq
                             if (upstreamStream != null) {
                                 deferredHalfClose = true
+                            } else {
+                                signalToComplete = tlsHelloCompleteSignal
+                                tlsHelloCompleteSignal = null
                             }
                         }
                     } else {
@@ -1113,7 +1122,12 @@ class TrustTunnelVpnService : VpnService() {
                     clientNextSeq = (clientNextSeq + payload.size.toLong()) and 0xFFFFFFFFL
                 } else {
                     // Out-of-order segment: buffer until missing bytes arrive (capped to prevent RAM bloat)
-                    if (outOfOrder.size < 32) {
+                    val existingOoo = outOfOrder[seq]
+                    if (existingOoo != null) {
+                        if (payload.size > existingOoo.size) {
+                            outOfOrder[seq] = payload
+                        }
+                    } else if (outOfOrder.size < 32) {
                         outOfOrder[seq] = payload
                     }
                     deferredAck = clientNextSeq
@@ -1135,7 +1149,7 @@ class TrustTunnelVpnService : VpnService() {
                         }
                     }
 
-                    if (hasFin) {
+                    if (hasFin && !clientFinPending) {
                         clientFinPending = true
                         clientNextSeq = (clientNextSeq + 1L) and 0xFFFFFFFFL
                         shouldHalfClose = true
@@ -1143,41 +1157,56 @@ class TrustTunnelVpnService : VpnService() {
                     ackToSend = clientNextSeq
 
                     if (upstreamStream == null) {
-                        bufferedBeforeConnect.addAll(orderedChunks)
+                        for (c in orderedChunks) {
+                            bufferedBeforeConnect.add(c)
+                            bufferedBeforeConnectBytes += c.size
+                        }
                         if (connecting.compareAndSet(false, true)) {
-                            firstConnectPayload = orderedChunks.firstOrNull()
+                            val first = orderedChunks.firstOrNull()
+                            if (first != null) {
+                                val expectedLen = PacketParser.expectedTlsClientHelloLength(first)
+                                if (expectedLen > bufferedBeforeConnectBytes && !clientFinPending) {
+                                    expectedTlsHelloBytes = expectedLen.coerceAtMost(MAX_CLIENT_HELLO_SNIFF_BYTES)
+                                    val sig = CompletableDeferred<Unit>()
+                                    tlsHelloCompleteSignal = sig
+                                    waitSignal = sig
+                                }
+                                startConnect = true
+                            }
+                        } else {
+                            val sig = tlsHelloCompleteSignal
+                            if (sig != null && (bufferedBeforeConnectBytes >= expectedTlsHelloBytes || clientFinPending)) {
+                                tlsHelloCompleteSignal = null
+                                signalToComplete = sig
+                            }
+                        }
+                    } else {
+                        // Enqueue inside stateLock so chunks can never overtake connectAndRelay's initialChunks
+                        for (chunk in orderedChunks) {
+                            queuedWriteBytes.addAndGet(chunk.size.toLong())
+                            writeChannel.trySend(WriteCommand.Data(chunk))
+                        }
+                        if (shouldHalfClose) {
+                            writeChannel.trySend(WriteCommand.HalfClose)
                         }
                     }
                 } else {
+                    if (deferredHalfClose) {
+                        writeChannel.trySend(WriteCommand.HalfClose)
+                    }
                     ackToSend = clientNextSeq
                 }
             }
 
-            // Send ACK strictly outside stateLock to prevent lock-inversion with tunWriteLock
-            if (deferredAck != null) {
-                sendAck(deferredAck!!)
-                if (deferredHalfClose) {
-                    writeChannel.trySend(WriteCommand.HalfClose)
-                }
-                return
-            }
-            sendAck(ackToSend)
+            signalToComplete?.complete(Unit)
 
-            if (firstConnectPayload != null) {
-                val helloInfo = PacketParser.extractTlsClientHelloInfo(firstConnectPayload!!)
+            // Send ACK strictly outside stateLock to prevent lock-inversion with tunWriteLock
+            sendAck(deferredAck ?: ackToSend)
+
+            if (startConnect) {
                 workerJob = scope.launch(relayDispatcher) {
-                    connectAndRelay(helloInfo.sni, helloInfo.hasEch)
+                    connectAndRelay(waitSignal)
                 }
-            } else if (upstreamStream != null) {
-                for (chunk in orderedChunks) {
-                    queuedWriteBytes.addAndGet(chunk.size.toLong())
-                    writeChannel.trySend(WriteCommand.Data(chunk))
-                }
-                if (shouldHalfClose) {
-                    writeChannel.trySend(WriteCommand.HalfClose)
-                }
-            } else if (shouldHalfClose) {
-                synchronized(stateLock) { clientFinPending = true }
             }
         }
 
@@ -1191,22 +1220,24 @@ class TrustTunnelVpnService : VpnService() {
 
         fun onClientFin(finSeq: Long) {
             if (closed.get()) return
-            var sendHalfClose = false
+            var signalToComplete: CompletableDeferred<Unit>? = null
             val ackVal: Long
             synchronized(stateLock) {
                 if (PacketParser.seqCompare(finSeq, clientNextSeq) == 0 && !clientFinPending) {
                     clientFinPending = true
                     clientNextSeq = (clientNextSeq + 1L) and 0xFFFFFFFFL
                     if (upstreamStream != null) {
-                        sendHalfClose = true
+                        writeChannel.trySend(WriteCommand.HalfClose)
+                    } else {
+                        signalToComplete = tlsHelloCompleteSignal
+                        tlsHelloCompleteSignal = null
                     }
                 }
                 ackVal = clientNextSeq
             }
+            signalToComplete?.complete(Unit)
             sendAck(ackVal)
-            if (sendHalfClose) {
-                writeChannel.trySend(WriteCommand.HalfClose)
-            } else if (!connecting.get()) {
+            if (!connecting.get()) {
                 // Client closed before ever sending payload
                 sendFin()
                 close(asyncStreamClose = true)
@@ -1226,7 +1257,44 @@ class TrustTunnelVpnService : VpnService() {
             writeControlPacket(seq = serverSeq.get(), ack = ack, flags = TCP_ACK, windowSize = advertisedWindow())
         }
 
-        private fun connectAndRelay(sniHost: String?, hasEch: Boolean = false) {
+        private fun buildClientHelloSnapshot(): ByteArray? {
+            synchronized(stateLock) {
+                if (bufferedBeforeConnect.isEmpty()) return null
+                if (bufferedBeforeConnect.size == 1) return bufferedBeforeConnect[0]
+                val total = bufferedBeforeConnectBytes.coerceAtMost(MAX_CLIENT_HELLO_SNIFF_BYTES)
+                val combined = ByteArray(total)
+                var pos = 0
+                for (chunk in bufferedBeforeConnect) {
+                    if (pos >= total) break
+                    val copy = minOf(chunk.size, total - pos)
+                    System.arraycopy(chunk, 0, combined, pos, copy)
+                    pos += copy
+                }
+                return combined
+            }
+        }
+
+        private suspend fun connectAndRelay(waitSignal: CompletableDeferred<Unit>?) {
+            if (waitSignal != null) {
+                withTimeoutOrNull(TLS_HELLO_WAIT_TIMEOUT_MS) {
+                    waitSignal.await()
+                }
+                synchronized(stateLock) {
+                    if (tlsHelloCompleteSignal === waitSignal) {
+                        tlsHelloCompleteSignal = null
+                    }
+                }
+            }
+            if (closed.get()) return
+            val helloBytes = buildClientHelloSnapshot()
+            val helloInfo = if (helloBytes != null) {
+                PacketParser.extractTlsClientHelloInfo(helloBytes)
+            } else {
+                PacketParser.TlsClientHelloInfo(null, false)
+            }
+            val sniHost = helloInfo.sni
+            val hasEch = helloInfo.hasEch
+
             val profile = activeProfile ?: run {
                 closeWithRst()
                 return
@@ -1300,9 +1368,7 @@ class TrustTunnelVpnService : VpnService() {
                     } catch (firstErr: Exception) {
                         val canRetryAlternate = secondaryConnectHost != primaryConnectHost &&
                             !closed.get() &&
-                            (firstErr.message?.contains("RST_STREAM", ignoreCase = true) == true ||
-                                firstErr.message?.contains("-> 50", ignoreCase = true) == true ||
-                                firstErr.message?.contains("-> 40", ignoreCase = true) == true)
+                            TrustTunnelProtocolClient.isRetryableConnectError(firstErr)
                         if (canRetryAlternate) {
                             usedAlternateFallback = true
                             TrustTunnelProtocolClient.openTcpTunnel(
@@ -1348,28 +1414,30 @@ class TrustTunnelVpnService : VpnService() {
                 sniDetected = sniHost != null
             )
 
-            if (closed.get()) {
-                stream.close()
-                return
-            }
-
-            // Enqueue all buffered ClientHello / initial payload strictly in order BEFORE exposing upstreamStream
-            val initialChunks: List<ByteArray>
-            val pendingFin: Boolean
+            // Enqueue all buffered ClientHello / initial payload strictly in order INSIDE stateLock
+            // before exposing upstreamStream so concurrent onClientData chunks can never overtake them.
             val isProxy = match.action != RouteAction.DIRECT
             isProxyRoute = isProxy
+            var abortedBeforeBind = false
             synchronized(stateLock) {
-                initialChunks = bufferedBeforeConnect.toList()
-                bufferedBeforeConnect.clear()
-                pendingFin = clientFinPending
-                upstreamStream = stream
+                if (closed.get()) {
+                    abortedBeforeBind = true
+                } else {
+                    for (chunk in bufferedBeforeConnect) {
+                        queuedWriteBytes.addAndGet(chunk.size.toLong())
+                        writeChannel.trySend(WriteCommand.Data(chunk))
+                    }
+                    bufferedBeforeConnect.clear()
+                    bufferedBeforeConnectBytes = 0
+                    if (clientFinPending) {
+                        writeChannel.trySend(WriteCommand.HalfClose)
+                    }
+                    upstreamStream = stream
+                }
             }
-            for (chunk in initialChunks) {
-                queuedWriteBytes.addAndGet(chunk.size.toLong())
-                writeChannel.trySend(WriteCommand.Data(chunk))
-            }
-            if (pendingFin) {
-                writeChannel.trySend(WriteCommand.HalfClose)
+            if (abortedBeforeBind) {
+                stream.close()
+                return
             }
 
             // Start single serialized writer coroutine with coalesced flushing (fewer TLS frames & radio wakeups)
@@ -1493,10 +1561,15 @@ class TrustTunnelVpnService : VpnService() {
             workerJob?.cancel()
             val streamToClose = upstreamStream
             upstreamStream = null
+            val pendingHelloSignal: CompletableDeferred<Unit>?
             synchronized(stateLock) {
+                pendingHelloSignal = tlsHelloCompleteSignal
+                tlsHelloCompleteSignal = null
                 bufferedBeforeConnect.clear()
+                bufferedBeforeConnectBytes = 0
                 outOfOrder.clear()
             }
+            pendingHelloSignal?.cancel()
             if (streamToClose != null) {
                 if (asyncStreamClose) {
                     scope.launch { runCatching { streamToClose.close() } }
@@ -1849,6 +1922,8 @@ class TrustTunnelVpnService : VpnService() {
         private const val MAX_UDP_SESSIONS = 192
         private const val MAX_QUEUED_WRITE_BYTES = 256L * 1024L
         private const val UNCONNECTED_TCP_TIMEOUT_MS = 15_000L
+        private const val MAX_CLIENT_HELLO_SNIFF_BYTES = 8_192
+        private const val TLS_HELLO_WAIT_TIMEOUT_MS = 150L
         private const val TCP_MSS = 1360
         private const val MAX_ICMP_PER_SEC = 10
         private const val MAX_RST_PER_SEC = 20

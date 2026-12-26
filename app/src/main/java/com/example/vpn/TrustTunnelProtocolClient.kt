@@ -843,7 +843,7 @@ object TrustTunnelProtocolClient {
         if (zoneIdx > 0) {
             host = host.substring(0, zoneIdx)
         }
-        if (':' !in host) return host
+        if (':' !in host) return host.trimEnd('.')
 
         val bytes = parseIpv6Bytes(host) ?: return host
         // Unwrap IPv4-mapped IPv6 (::ffff:0:0/96) to plain IPv4 for IPv4-only endpoints
@@ -915,6 +915,19 @@ object TrustTunnelProtocolClient {
         }
         return false
     }
+
+    /**
+     * Returns true when a CONNECT error (HTTP/2 or HTTP/1.1) warrants retrying with the
+     * alternate target host (e.g. destination IP instead of SNI, or vice versa).
+     */
+    fun isRetryableConnectError(error: Throwable): Boolean {
+        val msg = error.message ?: return false
+        if (msg.contains("RST_STREAM", ignoreCase = true)) return true
+        if (msg.contains("-> 40") || msg.contains("-> 50")) return true
+        return HTTP1_RETRYABLE_STATUS_REGEX.containsMatchIn(msg)
+    }
+
+    private val HTTP1_RETRYABLE_STATUS_REGEX = Regex("-> HTTP/1\\.[01] [45]0\\d\\b", RegexOption.IGNORE_CASE)
 
     private fun parseIpv6Bytes(text: String): ByteArray? {
         val input = text.trim().lowercase()
