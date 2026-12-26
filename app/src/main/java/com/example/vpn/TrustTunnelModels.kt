@@ -84,6 +84,40 @@ data class LogSettings(
     val showSpeedInNotification: Boolean = true
 )
 
+enum class VpnDnsMode {
+    AUTO,
+    TUNNEL_ONLY,
+    DIRECT_FIRST
+}
+
+data class VpnDnsSettings(
+    val dnsMode: VpnDnsMode = VpnDnsMode.AUTO,
+    val customDnsServer: String = "",
+    val sniffingEnabled: Boolean = true,
+    val resolveViaServer: Boolean = true
+) {
+    companion object {
+        val PRESET_SERVERS: List<String> = listOf("1.1.1.1", "8.8.8.8", "9.9.9.9", "77.88.88.8")
+
+        fun isValidIpLiteral(raw: String): Boolean {
+            val s = raw.trim()
+            if (s.isEmpty()) return false
+            if ('.' in s && ':' !in s) {
+                val parts = s.split('.')
+                if (parts.size != 4) return false
+                return parts.all { part ->
+                    part.isNotEmpty() && part.length <= 3 && part.all { it in '0'..'9' } &&
+                        (part.toIntOrNull()?.let { it in 0..255 } == true)
+                }
+            }
+            if (':' in s) {
+                return TrustTunnelProtocolClient.isIpv6Literal(s)
+            }
+            return false
+        }
+    }
+}
+
 data class VpnTrafficStats(
     val txBytes: Long = 0L,
     val rxBytes: Long = 0L,

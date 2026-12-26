@@ -34,6 +34,7 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -58,6 +59,8 @@ import com.example.ui.theme.LocalRouteColors
 import com.example.vpn.LogLevel
 import com.example.vpn.LogSettings
 import com.example.vpn.OperatingMode
+import com.example.vpn.VpnDnsMode
+import com.example.vpn.VpnDnsSettings
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -472,12 +475,14 @@ fun LogSettingsSheet(
 @Composable
 fun GeneralSettingsSheet(
     disableIpv6: Boolean,
+    vpnDnsSettings: VpnDnsSettings,
     operatingMode: OperatingMode,
     appLanguage: AppLanguage,
     darkTheme: Boolean,
     autoCheckUpdates: Boolean,
     autoUpdateGeoAssets: Boolean,
     onDisableIpv6Change: (Boolean) -> Unit,
+    onVpnDnsSettingsChange: (VpnDnsSettings) -> Unit,
     onOperatingModeChange: (OperatingMode) -> Unit,
     onSelectLanguage: (AppLanguage) -> Unit,
     onToggleTheme: () -> Unit,
@@ -486,6 +491,11 @@ fun GeneralSettingsSheet(
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    var customDnsText by remember(vpnDnsSettings.customDnsServer) {
+        mutableStateOf(vpnDnsSettings.customDnsServer)
+    }
+    val customDnsTrimmed = customDnsText.trim()
+    val customDnsError = customDnsTrimmed.isNotEmpty() && !VpnDnsSettings.isValidIpLiteral(customDnsTrimmed)
 
     ModalBottomSheet(
         onDismissRequest = onDismiss,
@@ -545,6 +555,168 @@ fun GeneralSettingsSheet(
                     checked = disableIpv6,
                     onCheckedChange = onDisableIpv6Change,
                     modifier = Modifier.testTag("disable_ipv6_switch")
+                )
+            }
+
+            Spacer(modifier = Modifier.height(12.dp))
+            HorizontalDivider(color = LocalRouteColors.current.borderSubtle.copy(alpha = 0.5f))
+            Spacer(modifier = Modifier.height(12.dp))
+
+            // VPN DNS & Sniffing section
+            Text(
+                text = stringResource(R.string.settings_section_vpn_dns),
+                style = MaterialTheme.typography.labelLarge,
+                color = MaterialTheme.colorScheme.primary
+            )
+            Spacer(modifier = Modifier.height(8.dp))
+            Text(
+                text = stringResource(R.string.settings_dns_mode_label),
+                style = MaterialTheme.typography.titleSmall
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = vpnDnsSettings.dnsMode == VpnDnsMode.AUTO,
+                    onClick = { onVpnDnsSettingsChange(vpnDnsSettings.copy(dnsMode = VpnDnsMode.AUTO)) },
+                    label = { Text(stringResource(R.string.settings_dns_mode_auto)) },
+                    modifier = Modifier.testTag("settings_dns_mode_auto_chip")
+                )
+                FilterChip(
+                    selected = vpnDnsSettings.dnsMode == VpnDnsMode.TUNNEL_ONLY,
+                    onClick = { onVpnDnsSettingsChange(vpnDnsSettings.copy(dnsMode = VpnDnsMode.TUNNEL_ONLY)) },
+                    label = { Text(stringResource(R.string.settings_dns_mode_tunnel)) },
+                    modifier = Modifier.testTag("settings_dns_mode_tunnel_chip")
+                )
+                FilterChip(
+                    selected = vpnDnsSettings.dnsMode == VpnDnsMode.DIRECT_FIRST,
+                    onClick = { onVpnDnsSettingsChange(vpnDnsSettings.copy(dnsMode = VpnDnsMode.DIRECT_FIRST)) },
+                    label = { Text(stringResource(R.string.settings_dns_mode_direct)) },
+                    modifier = Modifier.testTag("settings_dns_mode_direct_chip")
+                )
+            }
+            Text(
+                text = when (vpnDnsSettings.dnsMode) {
+                    VpnDnsMode.AUTO -> stringResource(R.string.settings_dns_mode_auto_hint)
+                    VpnDnsMode.TUNNEL_ONLY -> stringResource(R.string.settings_dns_mode_tunnel_hint)
+                    VpnDnsMode.DIRECT_FIRST -> stringResource(R.string.settings_dns_mode_direct_hint)
+                },
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+            Text(
+                text = stringResource(R.string.settings_dns_server_label),
+                style = MaterialTheme.typography.titleSmall
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                FilterChip(
+                    selected = vpnDnsSettings.customDnsServer.isBlank(),
+                    onClick = {
+                        customDnsText = ""
+                        onVpnDnsSettingsChange(vpnDnsSettings.copy(customDnsServer = ""))
+                    },
+                    label = { Text(stringResource(R.string.settings_dns_preset_profile)) },
+                    modifier = Modifier.testTag("settings_dns_preset_profile_chip")
+                )
+                VpnDnsSettings.PRESET_SERVERS.forEach { preset ->
+                    FilterChip(
+                        selected = vpnDnsSettings.customDnsServer == preset,
+                        onClick = {
+                            customDnsText = preset
+                            onVpnDnsSettingsChange(vpnDnsSettings.copy(customDnsServer = preset))
+                        },
+                        label = { Text(preset, fontFamily = JetBrainsMonoFamily) },
+                        modifier = Modifier.testTag("settings_dns_preset_${preset.replace('.', '_')}_chip")
+                    )
+                }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
+            OutlinedTextField(
+                value = customDnsText,
+                onValueChange = { input ->
+                    customDnsText = input
+                    val trimmed = input.trim()
+                    if (trimmed.isEmpty() || VpnDnsSettings.isValidIpLiteral(trimmed)) {
+                        onVpnDnsSettingsChange(vpnDnsSettings.copy(customDnsServer = trimmed))
+                    }
+                },
+                singleLine = true,
+                isError = customDnsError,
+                label = { Text(stringResource(R.string.settings_dns_custom_label)) },
+                placeholder = { Text(stringResource(R.string.settings_dns_custom_placeholder)) },
+                supportingText = {
+                    Text(
+                        text = if (customDnsError) {
+                            stringResource(R.string.settings_dns_custom_error)
+                        } else {
+                            stringResource(R.string.settings_dns_reconnect_hint)
+                        }
+                    )
+                },
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .testTag("settings_dns_custom_input")
+            )
+
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.settings_sniffing_title),
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    Text(
+                        text = stringResource(R.string.settings_sniffing_subtitle),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = vpnDnsSettings.sniffingEnabled,
+                    onCheckedChange = { onVpnDnsSettingsChange(vpnDnsSettings.copy(sniffingEnabled = it)) },
+                    modifier = Modifier.testTag("vpn_sniffing_switch")
+                )
+            }
+            Spacer(modifier = Modifier.height(10.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = stringResource(R.string.settings_resolve_server_title),
+                        style = MaterialTheme.typography.titleSmall
+                    )
+                    Text(
+                        text = stringResource(R.string.settings_resolve_server_subtitle),
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Spacer(modifier = Modifier.width(8.dp))
+                Switch(
+                    checked = vpnDnsSettings.resolveViaServer,
+                    onCheckedChange = { onVpnDnsSettingsChange(vpnDnsSettings.copy(resolveViaServer = it)) },
+                    modifier = Modifier.testTag("vpn_resolve_server_switch")
                 )
             }
 

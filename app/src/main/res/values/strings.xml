@@ -261,7 +261,7 @@
     <string name="settings_disable_ipv6_subtitle">Block IPv6 targets and use IPv4 only (for endpoints without IPv6)</string>
     <string name="rule_ipv6_disabled">IPv6 disabled</string>
     <string name="more_settings_title">Settings</string>
-    <string name="more_settings_subtitle">IPv6, operating mode, language and theme</string>
+    <string name="more_settings_subtitle">DNS, Sniffing, IPv6, mode, language and theme</string>
     <string name="settings_title">Settings</string>
     <string name="settings_section_network">Network</string>
     <string name="settings_section_mode">Operating mode</string>
@@ -402,4 +402,24 @@
     <string name="geo_auto_update_dialog_option">Enable daily auto-update (every 24h)</string>
     <string name="geo_auto_update_assets_subtitle">Updates downloaded databases automatically in the background</string>
     <string name="msg_geo_auto_updated">Geo databases updated automatically</string>
+
+    <!-- VPN DNS, Sniffing & Resolve Server -->
+    <string name="settings_section_vpn_dns">VPN DNS &amp; Sniffing</string>
+    <string name="settings_dns_mode_label">DNS resolution mode</string>
+    <string name="settings_dns_mode_auto">Auto</string>
+    <string name="settings_dns_mode_tunnel">Via tunnel</string>
+    <string name="settings_dns_mode_direct">Direct</string>
+    <string name="settings_dns_mode_auto_hint">DIRECT rules use UDP:53; PROXY rules resolve over the tunnel</string>
+    <string name="settings_dns_mode_tunnel_hint">All DNS queries go over TCP:53 through TrustTunnel (no ISP leaks)</string>
+    <string name="settings_dns_mode_direct_hint">Tries direct UDP:53 first, falls back to the tunnel on timeout</string>
+    <string name="settings_dns_server_label">VPN DNS server</string>
+    <string name="settings_dns_preset_profile">Profile</string>
+    <string name="settings_dns_custom_label">Custom DNS IP</string>
+    <string name="settings_dns_custom_placeholder">Leave empty to use profile DNS</string>
+    <string name="settings_dns_custom_error">Enter a valid IPv4 or IPv6 address</string>
+    <string name="settings_dns_reconnect_hint">Reconnect VPN to apply DNS server changes to Android</string>
+    <string name="settings_sniffing_title">Traffic sniffing</string>
+    <string name="settings_sniffing_subtitle">Detect domain names from TLS SNI and HTTP Host headers for routing</string>
+    <string name="settings_resolve_server_title">Resolve on server</string>
+    <string name="settings_resolve_server_subtitle">Send domain names to TrustTunnel instead of locally resolved IPs</string>
 </resources>

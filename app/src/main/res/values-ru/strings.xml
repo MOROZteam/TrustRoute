@@ -261,7 +261,7 @@
     <string name="settings_disable_ipv6_subtitle">Блокировать IPv6 и работать только через IPv4 (если сервер не поддерживает IPv6)</string>
     <string name="rule_ipv6_disabled">IPv6 отключён</string>
     <string name="more_settings_title">Настройки</string>
-    <string name="more_settings_subtitle">IPv6, режим работы, язык и тема оформления</string>
+    <string name="more_settings_subtitle">DNS, Sniffing, IPv6, режим, язык и тема</string>
     <string name="settings_title">Настройки</string>
     <string name="settings_section_network">Сеть</string>
     <string name="settings_section_mode">Режим работы</string>
@@ -402,4 +402,24 @@
     <string name="geo_auto_update_dialog_option">Включить автообновление каждые сутки</string>
     <string name="geo_auto_update_assets_subtitle">Автоматически обновляет загруженные базы в фоне</string>
     <string name="msg_geo_auto_updated">Базы Geo обновлены автоматически</string>
+
+    <!-- VPN DNS, Sniffing и Resolve Server -->
+    <string name="settings_section_vpn_dns">DNS и Sniffing для VPN</string>
+    <string name="settings_dns_mode_label">Режим разрешения DNS</string>
+    <string name="settings_dns_mode_auto">Авто</string>
+    <string name="settings_dns_mode_tunnel">Через туннель</string>
+    <string name="settings_dns_mode_direct">Напрямую</string>
+    <string name="settings_dns_mode_auto_hint">Правила DIRECT используют UDP:53, правила PROXY — через туннель</string>
+    <string name="settings_dns_mode_tunnel_hint">Все DNS-запросы идут по TCP:53 через TrustTunnel (без утечек)</string>
+    <string name="settings_dns_mode_direct_hint">Сначала прямой UDP:53, при таймауте — резерв через туннель</string>
+    <string name="settings_dns_server_label">DNS-сервер для VPN</string>
+    <string name="settings_dns_preset_profile">Профиль</string>
+    <string name="settings_dns_custom_label">Свой IP DNS-сервера</string>
+    <string name="settings_dns_custom_placeholder">Пусто — использовать DNS из профиля</string>
+    <string name="settings_dns_custom_error">Введите корректный IPv4 или IPv6 адрес</string>
+    <string name="settings_dns_reconnect_hint">Переподключите VPN, чтобы применить новый DNS-сервер в системе</string>
+    <string name="settings_sniffing_title">Sniffing трафика</string>
+    <string name="settings_sniffing_subtitle">Определять домен по TLS SNI и заголовку HTTP Host для маршрутизации</string>
+    <string name="settings_resolve_server_title">Разрешать на сервере (Resolve Server)</string>
+    <string name="settings_resolve_server_subtitle">Передавать домен на сервер TrustTunnel вместо локально полученного IP</string>
 </resources>

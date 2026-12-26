@@ -43,16 +43,19 @@ class LocaleSwitchingTest {
         composeRule.onNodeWithText("Экспорт и интеграция").assertIsDisplayed()
         composeRule.onNodeWithText("Экспорт JSON/TOML конфигов и кода интеграции").assertIsDisplayed()
         composeRule.onNodeWithText("Настройки").assertIsDisplayed()
-        composeRule.onNodeWithText("IPv6, режим работы, язык и тема оформления").assertIsDisplayed()
+        composeRule.onNodeWithText("DNS, Sniffing, IPv6, режим, язык и тема").assertIsDisplayed()
         composeRule.onNodeWithText("Логи и уведомления").assertIsDisplayed()
         composeRule.onNodeWithText("Фильтр журнала, размер буфера и скорость в шторке").assertIsDisplayed()
 
-        // Open GeneralSettingsSheet from More menu and verify IPv6 toggle lives there
+        // Open GeneralSettingsSheet from More menu and verify IPv6, DNS, Sniffing, and Resolve Server live there
         composeRule.onNodeWithTag("more_item_settings").performClick()
         composeRule.waitForIdle()
         composeRule.onNodeWithText("Сеть").assertIsDisplayed()
         composeRule.onNodeWithTag("disable_ipv6_switch").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithText("Полностью отключить IPv6").assertIsDisplayed()
+        composeRule.onNodeWithText("DNS и Sniffing для VPN").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("vpn_sniffing_switch").performScrollTo().assertIsDisplayed()
+        composeRule.onNodeWithTag("vpn_resolve_server_switch").performScrollTo().assertIsDisplayed()
         composeRule.onNodeWithTag("close_general_settings_button").performScrollTo().performClick()
         composeRule.waitForIdle()
 

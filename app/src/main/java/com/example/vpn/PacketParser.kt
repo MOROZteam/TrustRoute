@@ -605,6 +605,69 @@ object PacketParser {
         return TlsClientHelloInfo(sni = sni, hasEch = hasEch)
     }
 
+    private val HTTP_METHODS = arrayOf("GET ", "POST ", "HEAD ", "PUT ", "DELETE ", "OPTIONS ", "PATCH ")
+
+    /**
+     * Extracts the Host header value from a plain-text HTTP/1.x request payload (e.g. port 80).
+     * Strips any optional :port suffix and trailing dot so GeoSite matching and CONNECT :authority
+     * receive a clean lowercase hostname. Returns null for non-HTTP or malformed payloads.
+     */
+    fun extractHttpHostHeader(data: ByteArray, offset: Int = 0, length: Int = data.size - offset): String? {
+        if (length < 14 || offset < 0 || offset + length > data.size) return null
+        val scanLen = length.coerceAtMost(4096)
+        val firstLineEnd = run {
+            val end = offset + scanLen
+            var i = offset
+            while (i < end && i < offset + 12) {
+                if (data[i] == ' '.code.toByte()) return@run i + 1
+                i++
+            }
+            return null
+        }
+        val method = String(data, offset, firstLineEnd - offset, StandardCharsets.US_ASCII)
+        if (HTTP_METHODS.none { it == method }) return null
+
+        val headerText = String(data, offset, scanLen, StandardCharsets.ISO_8859_1)
+        val headerEndIdx = headerText.indexOf("\r\n\r\n").let {
+            if (it >= 0) it else headerText.indexOf("\n\n").let { n -> if (n >= 0) n else headerText.length }
+        }
+        var lineStart = headerText.indexOf('\n')
+        if (lineStart < 0 || lineStart >= headerEndIdx) return null
+        lineStart += 1
+
+        while (lineStart < headerEndIdx) {
+            val nextNl = headerText.indexOf('\n', lineStart)
+            val lineEnd = if (nextNl in lineStart..headerEndIdx) nextNl else headerEndIdx
+            var rawEnd = lineEnd
+            if (rawEnd > lineStart && headerText[rawEnd - 1] == '\r') rawEnd--
+            if (rawEnd - lineStart > 5 &&
+                headerText.regionMatches(lineStart, "host:", 0, 5, ignoreCase = true)
+            ) {
+                var value = headerText.substring(lineStart + 5, rawEnd).trim()
+                if (value.isEmpty()) return null
+                // Strip [ipv6]:port or host:port
+                value = if (value.startsWith("[")) {
+                    val closeIdx = value.indexOf(']')
+                    if (closeIdx <= 1) return null
+                    value.substring(1, closeIdx)
+                } else {
+                    val colonIdx = value.indexOf(':')
+                    if (colonIdx >= 0) value.substring(0, colonIdx) else value
+                }
+                value = value.trim().trimEnd('.').lowercase()
+                if (value.isEmpty() || value.length > 253) return null
+                if (value.startsWith('-') || value.endsWith('-') || ".." in value) return null
+                val validChars = value.all { ch ->
+                    ch in 'a'..'z' || ch in '0'..'9' || ch == '-' || ch == '.' || ch == ':'
+                }
+                return if (validChars) value else null
+            }
+            if (nextNl < 0) break
+            lineStart = nextNl + 1
+        }
+        return null
+    }
+
     /**
      * Extracts queried domain name from a DNS UDP packet question section (port 53).
      */
@@ -715,6 +778,44 @@ object PacketParser {
             if (pos > resp.size) break
         }
         return if (minTtl == Long.MAX_VALUE) 120L else minTtl.coerceIn(30L, 1800L)
+    }
+
+    /**
+     * Extracts IPv4 Type-A (class IN) answer addresses from a NOERROR DNS response so
+     * Resolve-Server mode can recover the domain name when TLS/HTTP sniffing yields nothing.
+     */
+    fun extractDnsAnswerIpv4s(resp: ByteArray): List<String> {
+        if (resp.size < 12) return emptyList()
+        val rcode = resp[3].toInt() and 0x0F
+        if (rcode != 0) return emptyList()
+        val qdCount = readU16(resp, 4)
+        val anCount = readU16(resp, 6)
+        if (anCount <= 0) return emptyList()
+
+        var pos = 12
+        for (q in 0 until qdCount) {
+            pos = skipDnsName(resp, pos) ?: return emptyList()
+            pos += 4 // QTYPE + QCLASS
+            if (pos > resp.size) return emptyList()
+        }
+        val result = ArrayList<String>(minOf(anCount, 8))
+        for (a in 0 until anCount) {
+            pos = skipDnsName(resp, pos) ?: break
+            if (pos + 10 > resp.size) break
+            val type = readU16(resp, pos)
+            val qclass = readU16(resp, pos + 2)
+            val rdLen = readU16(resp, pos + 8)
+            val rdataStart = pos + 10
+            val rdataEnd = rdataStart + rdLen
+            if (rdataEnd > resp.size) break
+            if (type == 1 && qclass == 1 && rdLen == 4) {
+                val ip = "${resp[rdataStart].toInt() and 0xFF}.${resp[rdataStart + 1].toInt() and 0xFF}." +
+                    "${resp[rdataStart + 2].toInt() and 0xFF}.${resp[rdataStart + 3].toInt() and 0xFF}"
+                result.add(ip)
+            }
+            pos = rdataEnd
+        }
+        return result
     }
 
     private fun skipDnsName(data: ByteArray, start: Int): Int? {

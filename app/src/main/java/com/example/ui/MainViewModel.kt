@@ -43,6 +43,8 @@ import com.example.vpn.OperatingMode
 import com.example.vpn.TrustTunnelDeepLink
 import com.example.vpn.TrustTunnelProfile
 import com.example.vpn.TrustTunnelProtocolClient
+import com.example.vpn.VpnDnsMode
+import com.example.vpn.VpnDnsSettings
 import com.example.vpn.TrustTunnelVpnService
 import com.example.vpn.VpnConnectionState
 import com.example.vpn.VpnRuntimeBus
@@ -123,6 +125,17 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _disableIpv6 = MutableStateFlow(prefs.getBoolean("disable_ipv6", false))
     val disableIpv6: StateFlow<Boolean> = _disableIpv6.asStateFlow()
+
+    private val _vpnDnsSettings = MutableStateFlow(
+        VpnDnsSettings(
+            dnsMode = VpnDnsMode.entries.firstOrNull { it.name == prefs.getString("vpn_dns_mode", null) }
+                ?: VpnDnsMode.AUTO,
+            customDnsServer = prefs.getString("vpn_dns_custom_server", "") ?: "",
+            sniffingEnabled = prefs.getBoolean("vpn_sniffing_enabled", true),
+            resolveViaServer = prefs.getBoolean("vpn_resolve_via_server", true)
+        )
+    )
+    val vpnDnsSettings: StateFlow<VpnDnsSettings> = _vpnDnsSettings.asStateFlow()
 
     private val _domainStrategy = MutableStateFlow(
         DomainStrategy.entries.firstOrNull { it.name == prefs.getString("domain_strategy", null) }
@@ -245,6 +258,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         VpnRuntimeBus.proxyConfig = _proxyConfig.value
         VpnRuntimeBus.applyLogSettings(_logSettings.value)
         VpnRuntimeBus.disableIpv6 = _disableIpv6.value
+        VpnRuntimeBus.vpnDnsSettings = _vpnDnsSettings.value
 
         viewModelScope.launch {
             if (!prefs.getBoolean("rules_initialized", false)) {
@@ -495,6 +509,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _disableIpv6.value = disabled
         VpnRuntimeBus.disableIpv6 = disabled
         prefs.edit().putBoolean("disable_ipv6", disabled).apply()
+    }
+
+    fun updateVpnDnsSettings(settings: VpnDnsSettings) {
+        val sanitized = settings.copy(customDnsServer = settings.customDnsServer.trim())
+        _vpnDnsSettings.value = sanitized
+        VpnRuntimeBus.vpnDnsSettings = sanitized
+        prefs.edit()
+            .putString("vpn_dns_mode", sanitized.dnsMode.name)
+            .putString("vpn_dns_custom_server", sanitized.customDnsServer)
+            .putBoolean("vpn_sniffing_enabled", sanitized.sniffingEnabled)
+            .putBoolean("vpn_resolve_via_server", sanitized.resolveViaServer)
+            .apply()
     }
 
     fun clearLiveLogs() {

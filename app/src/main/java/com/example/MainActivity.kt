@@ -167,6 +167,7 @@ private fun TrustRouteApp(
     val proxyConfig by vm.proxyConfig.collectAsStateWithLifecycle()
     val logSettings by vm.logSettings.collectAsStateWithLifecycle()
     val disableIpv6 by vm.disableIpv6.collectAsStateWithLifecycle()
+    val vpnDnsSettings by vm.vpnDnsSettings.collectAsStateWithLifecycle()
     val profiles by vm.profiles.collectAsStateWithLifecycle()
     val probeResults by vm.probeResults.collectAsStateWithLifecycle()
     val probingProfileId by vm.probingProfileId.collectAsStateWithLifecycle()
@@ -586,12 +587,14 @@ private fun TrustRouteApp(
         if (showGeneralSettings) {
             GeneralSettingsSheet(
                 disableIpv6 = disableIpv6,
+                vpnDnsSettings = vpnDnsSettings,
                 operatingMode = operatingMode,
                 appLanguage = appLanguage,
                 darkTheme = darkTheme,
                 autoCheckUpdates = autoCheckUpdates,
                 autoUpdateGeoAssets = autoUpdateGeoAssets,
                 onDisableIpv6Change = vm::setDisableIpv6,
+                onVpnDnsSettingsChange = vm::updateVpnDnsSettings,
                 onOperatingModeChange = vm::setOperatingMode,
                 onSelectLanguage = vm::setAppLanguage,
                 onToggleTheme = vm::toggleTheme,

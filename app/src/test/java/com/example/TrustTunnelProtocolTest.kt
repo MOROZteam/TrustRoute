@@ -956,5 +956,76 @@ class TrustTunnelProtocolTest {
         assertEquals(0, PacketParser.expectedTlsClientHelloLength(plainHttp))
         assertEquals(0, PacketParser.expectedTlsClientHelloLength(ByteArray(3)))
     }
+
+    @Test
+    fun vpnDnsSniffingAndResolveServerHelpersWorkProperly() {
+        // 1. Plain HTTP Host header sniffing
+        assertEquals(
+            "example.com",
+            PacketParser.extractHttpHostHeader("GET /index.html HTTP/1.1\r\nHost: Example.COM\r\nUser-Agent: test\r\n\r\n".toByteArray())
+        )
+        assertEquals(
+            "sub.example.org",
+            PacketParser.extractHttpHostHeader("POST /api HTTP/1.1\r\nUser-Agent: curl\r\nhost: sub.example.org:8080\r\n\r\n".toByteArray())
+        )
+        assertEquals(
+            "trail.example.net",
+            PacketParser.extractHttpHostHeader("HEAD / HTTP/1.1\r\nHost: trail.example.net.\r\n\r\n".toByteArray())
+        )
+        assertEquals(
+            null,
+            PacketParser.extractHttpHostHeader(byteArrayOf(0x16, 0x03, 0x01, 0x00, 0x10, 0x01, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
+        )
+        assertEquals(
+            null,
+            PacketParser.extractHttpHostHeader("GET / HTTP/1.1\r\nHost: bad host!\r\n\r\n".toByteArray())
+        )
+
+        // 2. DNS Type-A answer extraction (skips CNAME and AAAA)
+        val dnsResp = ByteArrayOutputStream().apply {
+            write(0x12); write(0x34) // ID
+            write(0x81); write(0x80) // NOERROR
+            write(0x00); write(0x01) // QDCOUNT = 1
+            write(0x00); write(0x03) // ANCOUNT = 3
+            write(ByteArray(4))
+            // Question: test.com A IN
+            write(4); write("test".toByteArray()); write(3); write("com".toByteArray()); write(0)
+            write(0x00); write(0x01); write(0x00); write(0x01)
+            // Answer 1: CNAME (type 5)
+            write(0xC0); write(0x0C)
+            write(0x00); write(0x05); write(0x00); write(0x01)
+            write(0x00); write(0x00); write(0x00); write(0x3C)
+            write(0x00); write(0x02); write(0xC0); write(0x0C)
+            // Answer 2: A (type 1) -> 93.184.216.34
+            write(0xC0); write(0x0C)
+            write(0x00); write(0x01); write(0x00); write(0x01)
+            write(0x00); write(0x00); write(0x00); write(0x3C)
+            write(0x00); write(0x04)
+            write(byteArrayOf(93.toByte(), 184.toByte(), 216.toByte(), 34))
+            // Answer 3: AAAA (type 28) -> skipped
+            write(0xC0); write(0x0C)
+            write(0x00); write(0x1C); write(0x00); write(0x01)
+            write(0x00); write(0x00); write(0x00); write(0x3C)
+            write(0x00); write(0x10); write(ByteArray(16))
+        }.toByteArray()
+        assertEquals(listOf("93.184.216.34"), PacketParser.extractDnsAnswerIpv4s(dnsResp))
+
+        val nxResp = dnsResp.clone().apply { this[3] = 0x83.toByte() }
+        assertTrue(PacketParser.extractDnsAnswerIpv4s(nxResp).isEmpty())
+
+        // 3. VpnDnsSettings defaults, modes, and IP validation
+        val defaults = com.example.vpn.VpnDnsSettings()
+        assertEquals(com.example.vpn.VpnDnsMode.AUTO, defaults.dnsMode)
+        assertEquals("", defaults.customDnsServer)
+        assertTrue(defaults.sniffingEnabled)
+        assertTrue(defaults.resolveViaServer)
+        assertEquals(3, com.example.vpn.VpnDnsMode.entries.size)
+        assertTrue(com.example.vpn.VpnDnsSettings.isValidIpLiteral("1.1.1.1"))
+        assertTrue(com.example.vpn.VpnDnsSettings.isValidIpLiteral("77.88.88.8"))
+        assertTrue(com.example.vpn.VpnDnsSettings.isValidIpLiteral("2606:4700:4700::1111"))
+        assertFalse(com.example.vpn.VpnDnsSettings.isValidIpLiteral("999.1.1.1"))
+        assertFalse(com.example.vpn.VpnDnsSettings.isValidIpLiteral("1.1.1."))
+        assertFalse(com.example.vpn.VpnDnsSettings.isValidIpLiteral("dns.google"))
+    }
 }
 

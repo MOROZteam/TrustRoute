@@ -36,6 +36,9 @@ object VpnRuntimeBus {
     var disableIpv6: Boolean = false
 
     @Volatile
+    var vpnDnsSettings: VpnDnsSettings = VpnDnsSettings()
+
+    @Volatile
     var isUiVisible: Boolean = false
         private set
 

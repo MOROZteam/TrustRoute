@@ -94,6 +94,9 @@ class TrustTunnelVpnService : VpnService() {
     private val udpSessions = ConcurrentHashMap<FlowKey, UdpSession>()
     private val proxiedUdpFlows = ConcurrentHashMap<FlowKey, Long>()
     private val dnsCache = ConcurrentHashMap<String, DnsCacheEntry>()
+    private val dnsIpToDomain = ConcurrentHashMap<String, DnsReverseEntry>()
+    @Volatile
+    private var lastDnsConfigKey: String = ""
     private val inFlightDns = ConcurrentHashMap<String, CompletableDeferred<ByteArray?>>()
     private val lastTcpPruneMs = AtomicLong(0L)
     private val lastUdpPruneMs = AtomicLong(0L)
@@ -128,6 +131,29 @@ class TrustTunnelVpnService : VpnService() {
     }
 
     private data class DnsCacheEntry(val response: ByteArray, val expiresAtMs: Long)
+    private data class DnsReverseEntry(val domain: String, val expiresAtMs: Long)
+
+    private fun effectiveVpnDns(profile: TrustTunnelProfile): String {
+        val custom = VpnRuntimeBus.vpnDnsSettings.customDnsServer.trim()
+        val raw = if (custom.isNotEmpty() && VpnDnsSettings.isValidIpLiteral(custom)) {
+            custom
+        } else {
+            profile.dnsServer.trim().ifBlank { "1.1.1.1" }
+        }
+        return if (VpnRuntimeBus.disableIpv6 && TrustTunnelProtocolClient.isIpv6Literal(raw)) {
+            "1.1.1.1"
+        } else {
+            raw
+        }
+    }
+
+    private fun resolveCustomDnsIpv4Bytes(overrideIp: String): ByteArray? {
+        val trimmed = overrideIp.trim()
+        if ('.' !in trimmed || ':' in trimmed || !VpnDnsSettings.isValidIpLiteral(trimmed)) return null
+        val parts = trimmed.split('.')
+        if (parts.size != 4) return null
+        return ByteArray(4) { i -> parts[i].toInt().toByte() }
+    }
 
     private val screenInteractive = AtomicBoolean(true)
     private var screenReceiverRegistered = false
@@ -274,12 +300,10 @@ class TrustTunnelVpnService : VpnService() {
         }
 
         try {
-            val rawDns = profile.dnsServer.trim().ifBlank { "1.1.1.1" }
-            val dnsServer = if (VpnRuntimeBus.disableIpv6 && TrustTunnelProtocolClient.isIpv6Literal(rawDns)) {
-                "1.1.1.1"
-            } else {
-                rawDns
-            }
+            val dnsSettings = VpnRuntimeBus.vpnDnsSettings
+            val hasValidCustomDns = VpnDnsSettings.isValidIpLiteral(dnsSettings.customDnsServer)
+            val dnsServer = effectiveVpnDns(profile)
+            lastDnsConfigKey = "${dnsSettings.dnsMode.name}|${dnsSettings.customDnsServer.trim()}"
             val builder = Builder()
                 .setSession("TrustRoute · ${profile.name}")
                 .setMtu(1400)
@@ -298,7 +322,7 @@ class TrustTunnelVpnService : VpnService() {
                 builder.addRoute("::", 0)
             }
 
-            if (dnsServer != "8.8.8.8") {
+            if (!hasValidCustomDns && dnsServer != "8.8.8.8") {
                 runCatching { builder.addDnsServer("8.8.8.8") }
             }
 
@@ -486,6 +510,7 @@ class TrustTunnelVpnService : VpnService() {
         udp2Mux = null
         proxiedUdpFlows.clear()
         dnsCache.clear()
+        dnsIpToDomain.clear()
         inFlightDns.values.forEach { it.cancel() }
         inFlightDns.clear()
         tcpSessions.values.forEach { it.close(asyncStreamClose = false) }
@@ -755,6 +780,13 @@ class TrustTunnelVpnService : VpnService() {
                 return
             }
         }
+        val dnsSettings = VpnRuntimeBus.vpnDnsSettings
+        val dnsConfigKey = "${dnsSettings.dnsMode.name}|${dnsSettings.customDnsServer.trim()}"
+        if (dnsConfigKey != lastDnsConfigKey) {
+            lastDnsConfigKey = dnsConfigKey
+            dnsCache.clear()
+            dnsIpToDomain.clear()
+        }
         val cacheKey = if (qtype > 0 && queryPayload.size >= 12) "$domain|$qtype" else null
         val now = System.currentTimeMillis()
         if (cacheKey != null) {
@@ -781,6 +813,13 @@ class TrustTunnelVpnService : VpnService() {
         }
 
         val profile = activeProfile
+        val effectiveDnsIp = if (profile != null) effectiveVpnDns(profile) else dstIpStr
+        val customDnsIpv4 = resolveCustomDnsIpv4Bytes(dnsSettings.customDnsServer)
+        val tryDirectFirst = when (dnsSettings.dnsMode) {
+            VpnDnsMode.TUNNEL_ONLY -> profile == null
+            VpnDnsMode.DIRECT_FIRST -> true
+            VpnDnsMode.AUTO -> action == RouteAction.DIRECT || profile == null
+        }
         scope.launch {
             var responseBytes: ByteArray? = null
             var usedTunnel = false
@@ -812,9 +851,11 @@ class TrustTunnelVpnService : VpnService() {
             }
 
             try {
-                // 1. If routed DIRECT or no active profile, try protected direct UDP first
-                if (action == RouteAction.DIRECT || profile == null) {
-                    responseBytes = sendDirectDnsUdp(dstIp, dstPort, queryPayload, timeoutMs = 1_200)
+                // 1. Try protected direct UDP first according to VPN DNS mode
+                if (tryDirectFirst) {
+                    val directTargetIp = customDnsIpv4 ?: dstIp
+                    val directTargetPort = if (customDnsIpv4 != null) 53 else dstPort
+                    responseBytes = sendDirectDnsUdp(directTargetIp, directTargetPort, queryPayload, timeoutMs = 1_200)
                 }
 
                 // 2. Otherwise (or on direct UDP timeout), resolve DNS-over-TCP through TrustTunnel
@@ -824,7 +865,7 @@ class TrustTunnelVpnService : VpnService() {
                         val disableIpv6 = VpnRuntimeBus.disableIpv6
                         TrustTunnelProtocolClient.resolveDnsOverTunnel(
                             profile = profile,
-                            dnsServerIp = profile.dnsServer.ifBlank { "1.1.1.1" },
+                            dnsServerIp = effectiveDnsIp,
                             queryPayload = queryPayload,
                             protectSocket = ::protect,
                             ipv4Only = disableIpv6
@@ -833,7 +874,7 @@ class TrustTunnelVpnService : VpnService() {
                         if (VpnRuntimeBus.logSettings.enabled) {
                             VpnRuntimeBus.addLog(
                                 targetHost = domain,
-                                dstIp = dstIpStr,
+                                dstIp = effectiveDnsIp,
                                 dstPort = 53,
                                 protocol = RouteProtocol.UDP,
                                 action = RouteAction.BLOCK,
@@ -850,15 +891,27 @@ class TrustTunnelVpnService : VpnService() {
             }
 
             val resp = responseBytes ?: return@launch
-            if (cacheKey != null) {
-                val ttlSec = PacketParser.extractDnsCacheTtlSeconds(resp)
-                if (ttlSec > 0L) {
-                    if (dnsCache.size > MAX_DNS_CACHE_ENTRIES) {
-                        val t = System.currentTimeMillis()
-                        dnsCache.entries.removeIf { it.value.expiresAtMs <= t }
-                        if (dnsCache.size > MAX_DNS_CACHE_ENTRIES) dnsCache.clear()
+            val cachedAtMs = System.currentTimeMillis()
+            val ttlSec = PacketParser.extractDnsCacheTtlSeconds(resp)
+            if (cacheKey != null && ttlSec > 0L) {
+                if (dnsCache.size > MAX_DNS_CACHE_ENTRIES) {
+                    dnsCache.entries.removeIf { it.value.expiresAtMs <= cachedAtMs }
+                    if (dnsCache.size > MAX_DNS_CACHE_ENTRIES) dnsCache.clear()
+                }
+                dnsCache[cacheKey] = DnsCacheEntry(resp, cachedAtMs + ttlSec * 1_000L)
+            }
+            if (qtype == 1 && domain.isNotBlank()) {
+                val answerIps = PacketParser.extractDnsAnswerIpv4s(resp)
+                if (answerIps.isNotEmpty()) {
+                    if (dnsIpToDomain.size > MAX_DNS_CACHE_ENTRIES) {
+                        dnsIpToDomain.entries.removeIf { it.value.expiresAtMs <= cachedAtMs }
+                        if (dnsIpToDomain.size > MAX_DNS_CACHE_ENTRIES) dnsIpToDomain.clear()
                     }
-                    dnsCache[cacheKey] = DnsCacheEntry(resp, System.currentTimeMillis() + ttlSec * 1_000L)
+                    val revExpiry = cachedAtMs + (if (ttlSec > 0L) ttlSec else 120L) * 1_000L
+                    for (ip in answerIps) {
+                        if (ip == "0.0.0.0" || ip.startsWith("127.")) continue
+                        dnsIpToDomain[ip] = DnsReverseEntry(domain, revExpiry)
+                    }
                 }
             }
             val replyPkt = PacketParser.buildIpv4UdpPacket(
@@ -883,9 +936,14 @@ class TrustTunnelVpnService : VpnService() {
                 VpnRuntimeBus.incDirectFlow()
             }
             if (VpnRuntimeBus.logSettings.enabled && VpnRuntimeBus.logSettings.logDns) {
+                val loggedDnsIp = when {
+                    usedTunnel -> effectiveDnsIp
+                    customDnsIpv4 != null -> dnsSettings.customDnsServer.trim()
+                    else -> dstIpStr
+                }
                 VpnRuntimeBus.addLog(
                     targetHost = domain,
-                    dstIp = dstIpStr,
+                    dstIp = loggedDnsIp,
                     dstPort = 53,
                     protocol = RouteProtocol.UDP,
                     action = if (usedTunnel) RouteAction.PROXY else RouteAction.DIRECT,
@@ -1164,12 +1222,14 @@ class TrustTunnelVpnService : VpnService() {
                         if (connecting.compareAndSet(false, true)) {
                             val first = orderedChunks.firstOrNull()
                             if (first != null) {
-                                val expectedLen = PacketParser.expectedTlsClientHelloLength(first)
-                                if (expectedLen > bufferedBeforeConnectBytes && !clientFinPending) {
-                                    expectedTlsHelloBytes = expectedLen.coerceAtMost(MAX_CLIENT_HELLO_SNIFF_BYTES)
-                                    val sig = CompletableDeferred<Unit>()
-                                    tlsHelloCompleteSignal = sig
-                                    waitSignal = sig
+                                if (VpnRuntimeBus.vpnDnsSettings.sniffingEnabled) {
+                                    val expectedLen = PacketParser.expectedTlsClientHelloLength(first)
+                                    if (expectedLen > bufferedBeforeConnectBytes && !clientFinPending) {
+                                        expectedTlsHelloBytes = expectedLen.coerceAtMost(MAX_CLIENT_HELLO_SNIFF_BYTES)
+                                        val sig = CompletableDeferred<Unit>()
+                                        tlsHelloCompleteSignal = sig
+                                        waitSignal = sig
+                                    }
                                 }
                                 startConnect = true
                             }
@@ -1286,29 +1346,54 @@ class TrustTunnelVpnService : VpnService() {
                 }
             }
             if (closed.get()) return
-            val helloBytes = buildClientHelloSnapshot()
+            val dnsSettings = VpnRuntimeBus.vpnDnsSettings
+            val helloBytes = if (dnsSettings.sniffingEnabled) buildClientHelloSnapshot() else null
             val helloInfo = if (helloBytes != null) {
                 PacketParser.extractTlsClientHelloInfo(helloBytes)
             } else {
                 PacketParser.TlsClientHelloInfo(null, false)
             }
             val sniHost = helloInfo.sni
+            val httpHost = if (dnsSettings.sniffingEnabled && sniHost == null && helloBytes != null) {
+                PacketParser.extractHttpHostHeader(helloBytes)
+            } else {
+                null
+            }
             val hasEch = helloInfo.hasEch
+            val sniffedHost = sniHost ?: httpHost
+
+            // Reverse-DNS fallback is used only when sniffing yielded no host (shared CDNs rely on SNI/Host first)
+            val mappedDomain = if (sniffedHost == null && dnsSettings.resolveViaServer) {
+                val entry = dnsIpToDomain[dstIpStr]
+                if (entry != null && entry.expiresAtMs > System.currentTimeMillis()) {
+                    entry.domain
+                } else {
+                    if (entry != null) dnsIpToDomain.remove(dstIpStr, entry)
+                    null
+                }
+            } else {
+                null
+            }
 
             val profile = activeProfile ?: run {
                 closeWithRst()
                 return
             }
-            val targetHost = sniHost ?: dstIpStr
+            val targetHost = sniffedHost ?: mappedDomain ?: dstIpStr
             val match = VpnRuntimeBus.activeEngine.evaluateFast(
                 rawInput = targetHost,
                 port = dstPort,
                 protocol = RouteProtocol.TCP
             )
 
-            val ruleLabel = if (hasEch) "${match.ruleName} (ECH)" else match.ruleName
+            val ruleLabel = when {
+                hasEch -> "${match.ruleName} (ECH)"
+                httpHost != null -> "${match.ruleName} (HTTP)"
+                mappedDomain != null -> "${match.ruleName} (rDNS)"
+                else -> match.ruleName
+            }
             val isBenchmarkIp = PacketParser.isBenchmarkIpv4(dstIp)
-            if (match.action == RouteAction.PROXY && isBenchmarkIp && sniHost == null) {
+            if (match.action == RouteAction.PROXY && isBenchmarkIp && sniffedHost == null && mappedDomain == null) {
                 VpnRuntimeBus.incBlockedFlow()
                 if (VpnRuntimeBus.logSettings.enabled) {
                     val label = if (LocaleHelper.isRussian()) {
@@ -1325,7 +1410,7 @@ class TrustTunnelVpnService : VpnService() {
             when (match.action) {
                 RouteAction.BLOCK -> {
                     VpnRuntimeBus.incBlockedFlow()
-                    VpnRuntimeBus.addLog(targetHost, dstIpStr, dstPort, RouteProtocol.TCP, RouteAction.BLOCK, ruleLabel, sniHost != null)
+                    VpnRuntimeBus.addLog(targetHost, dstIpStr, dstPort, RouteProtocol.TCP, RouteAction.BLOCK, ruleLabel, sniffedHost != null)
                     closeWithRst()
                     return
                 }
@@ -1338,8 +1423,13 @@ class TrustTunnelVpnService : VpnService() {
             }
 
             // When TLS ECH (0xFE0D) is present, outer SNI may be a cover host, so prefer dstIpStr
-            // unless dstIp is an unroutable RFC 2544 Fake-IP (in which case only the domain works remotely).
-            val primaryConnectHost = if (hasEch && !isBenchmarkIp) dstIpStr else targetHost
+            // unless dstIp is an unroutable RFC 2544 Fake-IP. When Resolve Server is enabled, send the
+            // domain name so the remote TrustTunnel server resolves it instead of using local/poisoned IPs.
+            val primaryConnectHost = when {
+                hasEch && !isBenchmarkIp -> dstIpStr
+                dnsSettings.resolveViaServer || isBenchmarkIp -> targetHost
+                else -> dstIpStr
+            }
             val secondaryConnectHost = when {
                 isBenchmarkIp -> primaryConnectHost
                 primaryConnectHost == dstIpStr -> targetHost
@@ -1392,7 +1482,7 @@ class TrustTunnelVpnService : VpnService() {
                         protocol = RouteProtocol.TCP,
                         action = RouteAction.BLOCK,
                         matchedRule = "ERR: ${TrustTunnelProtocolClient.friendlyTlsError(e).take(96)}",
-                        sniDetected = sniHost != null
+                        sniDetected = sniffedHost != null
                     )
                 }
                 closeWithRst()
@@ -1411,7 +1501,7 @@ class TrustTunnelVpnService : VpnService() {
                 protocol = RouteProtocol.TCP,
                 action = match.action,
                 matchedRule = finalRuleLabel,
-                sniDetected = sniHost != null
+                sniDetected = sniffedHost != null
             )
 
             // Enqueue all buffered ClientHello / initial payload strictly in order INSIDE stateLock
@@ -1937,6 +2027,13 @@ class TrustTunnelVpnService : VpnService() {
                 prefs.getString("app_language", com.example.AppLanguage.SYSTEM.code)
             )
             VpnRuntimeBus.disableIpv6 = prefs.getBoolean("disable_ipv6", false)
+            val dnsModeName = prefs.getString("vpn_dns_mode", null)
+            VpnRuntimeBus.vpnDnsSettings = VpnDnsSettings(
+                dnsMode = VpnDnsMode.entries.firstOrNull { it.name == dnsModeName } ?: VpnDnsMode.AUTO,
+                customDnsServer = prefs.getString("vpn_dns_custom_server", "") ?: "",
+                sniffingEnabled = prefs.getBoolean("vpn_sniffing_enabled", true),
+                resolveViaServer = prefs.getBoolean("vpn_resolve_via_server", true)
+            )
             VpnRuntimeBus.proxyConfig = LocalProxyConfig(
                 socksPort = prefs.getInt("proxy_socks_port", 10808),
                 httpPort = prefs.getInt("proxy_http_port", 10809),
