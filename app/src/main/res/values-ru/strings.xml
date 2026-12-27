@@ -424,4 +424,28 @@
     <string name="settings_sniffing_subtitle">Определять домен по TLS SNI и заголовку HTTP Host для маршрутизации</string>
     <string name="settings_resolve_server_title">Разрешать на сервере (Resolve Server)</string>
     <string name="settings_resolve_server_subtitle">Передавать домен на сервер TrustTunnel вместо локально полученного IP</string>
+
+    <!-- Режим разработчика, расширенные логи и канал обновлений -->
+    <string name="settings_section_developer">Режим разработчика</string>
+    <string name="dev_mode_taps_remaining">Нажмите ещё %1$d раз для включения режима разработчика</string>
+    <string name="dev_mode_enabled">Режим разработчика включён</string>
+    <string name="dev_mode_already_enabled">Режим разработчика уже включён</string>
+    <string name="dev_mode_disabled">Режим разработчика выключен</string>
+    <string name="dev_mode_disable_button">Отключить режим разработчика</string>
+    <string name="dev_badge">DEV</string>
+    <string name="dev_extended_logs_title">Расширенные логи диагностики</string>
+    <string name="dev_extended_logs_subtitle">Писать детали HTTP/2, TLS, пула, DNS и прокси (секреты скрываются)</string>
+    <string name="dev_clear_logs_button">Очистить логи диагностики</string>
+    <string name="dev_logs_cleared">Логи диагностики очищены</string>
+    <string name="dev_export_logs_button">Экспорт логов</string>
+    <string name="cd_export_logs">Экспортировать и поделиться логами</string>
+    <string name="dev_export_logs_title">Поделиться логами TrustRoute</string>
+    <string name="dev_export_logs_subject">Диагностические логи TrustRoute</string>
+    <string name="dev_export_logs_error">Не удалось экспортировать логи: %1$s</string>
+    <string name="settings_update_channel_label">Канал обновлений</string>
+    <string name="update_channel_stable">Стабильный</string>
+    <string name="update_channel_dev">Dev</string>
+    <string name="update_channel_stable_hint">Получать только официальные стабильные релизы GitHub</string>
+    <string name="update_channel_dev_hint">Включать dev-сборки и пре-релизы с GitHub</string>
+    <string name="changelog_badge_prerelease">Пре-релиз</string>
 </resources>

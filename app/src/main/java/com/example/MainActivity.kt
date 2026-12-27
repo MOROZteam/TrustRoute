@@ -191,6 +191,9 @@ private fun TrustRouteApp(
     val showMissingGeoPrompt by vm.showMissingGeoPrompt.collectAsStateWithLifecycle()
     val autoUpdateGeoAssets by vm.autoUpdateGeoAssets.collectAsStateWithLifecycle()
     val autoCheckUpdates by vm.autoCheckUpdates.collectAsStateWithLifecycle()
+    val developerMode by vm.developerMode.collectAsStateWithLifecycle()
+    val extendedLogs by vm.extendedLogs.collectAsStateWithLifecycle()
+    val updateChannel by vm.updateChannel.collectAsStateWithLifecycle()
     val updateState by vm.updateState.collectAsStateWithLifecycle()
     val updateDownloadBytesRead by vm.updateDownloadBytesRead.collectAsStateWithLifecycle()
     val updateDownloadTotalBytes by vm.updateDownloadTotalBytes.collectAsStateWithLifecycle()
@@ -471,7 +474,10 @@ private fun TrustRouteApp(
                             onCancelUpdateDownload = vm::cancelUpdateDownload,
                             onInstallUpdate = ::startApkInstallFlow,
                             onOpenUpdateDetails = { showAbout = true },
-                            onDismissUpdateBanner = vm::dismissUpdateBanner
+                            onDismissUpdateBanner = vm::dismissUpdateBanner,
+                            developerMode = developerMode,
+                            extendedLogs = extendedLogs,
+                            onExportLogs = vm::exportDiagnosticLogs
                         )
 
                         AppDestination.RULES -> RulesScreen(
@@ -594,6 +600,9 @@ private fun TrustRouteApp(
                 darkTheme = darkTheme,
                 autoCheckUpdates = autoCheckUpdates,
                 autoUpdateGeoAssets = autoUpdateGeoAssets,
+                developerMode = developerMode,
+                extendedLogs = extendedLogs,
+                updateChannel = updateChannel,
                 onDisableIpv6Change = vm::setDisableIpv6,
                 onVpnDnsSettingsChange = vm::updateVpnDnsSettings,
                 onOperatingModeChange = vm::setOperatingMode,
@@ -601,6 +610,11 @@ private fun TrustRouteApp(
                 onToggleTheme = vm::toggleTheme,
                 onAutoCheckUpdatesChange = vm::setAutoCheckUpdates,
                 onAutoUpdateGeoAssetsChange = vm::setAutoUpdateGeoAssets,
+                onExtendedLogsChange = vm::setExtendedLogs,
+                onUpdateChannelChange = vm::setUpdateChannel,
+                onExportLogs = vm::exportDiagnosticLogs,
+                onClearDevLogs = vm::clearDevLogs,
+                onDisableDeveloperMode = vm::disableDeveloperMode,
                 onDismiss = { showGeneralSettings = false }
             )
         }
@@ -608,6 +622,10 @@ private fun TrustRouteApp(
         if (showLogSettings) {
             LogSettingsSheet(
                 currentSettings = logSettings,
+                developerMode = developerMode,
+                extendedLogs = extendedLogs,
+                onExtendedLogsChange = vm::setExtendedLogs,
+                onExportLogs = vm::exportDiagnosticLogs,
                 onDismiss = { showLogSettings = false },
                 onSave = { settings ->
                     vm.saveLogSettings(settings)
@@ -618,7 +636,10 @@ private fun TrustRouteApp(
         }
 
         if (showChangelog) {
-            ChangelogSheet(onDismiss = { showChangelog = false })
+            ChangelogSheet(
+                includePrereleases = updateChannel == com.example.update.UpdateChannel.DEV,
+                onDismiss = { showChangelog = false }
+            )
         }
 
         if (showAbout) {
@@ -628,11 +649,15 @@ private fun TrustRouteApp(
                 downloadTotalBytes = updateDownloadTotalBytes,
                 autoCheckUpdates = autoCheckUpdates,
                 pendingPermissionHint = pendingPermissionHint,
+                developerMode = developerMode,
+                updateChannel = updateChannel,
                 onAutoCheckUpdatesChange = vm::setAutoCheckUpdates,
                 onCheckUpdate = { vm.checkForUpdates(force = true) },
                 onDownloadUpdate = vm::startUpdateDownload,
                 onCancelDownload = vm::cancelUpdateDownload,
                 onInstallApk = ::startApkInstallFlow,
+                onEnableDeveloperMode = vm::enableDeveloperMode,
+                onNotify = vm::requestSnackbar,
                 onDismiss = { showAbout = false }
             )
         }

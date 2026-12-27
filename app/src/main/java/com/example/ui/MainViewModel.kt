@@ -33,6 +33,8 @@ import com.example.engine.RoutingRule
 import com.example.update.AppUpdateManager
 import com.example.update.AppUpdateState
 import com.example.update.GitHubReleaseInfo
+import com.example.update.UpdateChannel
+import com.example.vpn.DevDiagnosticsLog
 import com.example.vpn.EndpointProbeResult
 import com.example.vpn.LiveConnectionLog
 import com.example.vpn.LocalProxyConfig
@@ -222,6 +224,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     private val _autoCheckUpdates = MutableStateFlow(prefs.getBoolean("auto_check_updates", true))
     val autoCheckUpdates: StateFlow<Boolean> = _autoCheckUpdates.asStateFlow()
 
+    private val _developerMode = MutableStateFlow(prefs.getBoolean("developer_mode", false))
+    val developerMode: StateFlow<Boolean> = _developerMode.asStateFlow()
+
+    private val _extendedLogs = MutableStateFlow(prefs.getBoolean("extended_logs", false))
+    val extendedLogs: StateFlow<Boolean> = _extendedLogs.asStateFlow()
+
+    private val _updateChannel = MutableStateFlow(
+        UpdateChannel.entries.firstOrNull { it.name == prefs.getString("update_channel", null) }
+            ?: UpdateChannel.STABLE
+    )
+    val updateChannel: StateFlow<UpdateChannel> = _updateChannel.asStateFlow()
+
     private val _updateState = MutableStateFlow<AppUpdateState>(AppUpdateState.Idle)
     val updateState: StateFlow<AppUpdateState> = _updateState.asStateFlow()
 
@@ -259,6 +273,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         VpnRuntimeBus.applyLogSettings(_logSettings.value)
         VpnRuntimeBus.disableIpv6 = _disableIpv6.value
         VpnRuntimeBus.vpnDnsSettings = _vpnDnsSettings.value
+        VpnRuntimeBus.developerMode = _developerMode.value
+        VpnRuntimeBus.extendedLogs = _extendedLogs.value
+        DevDiagnosticsLog.enabled = _developerMode.value && _extendedLogs.value
 
         viewModelScope.launch {
             if (!prefs.getBoolean("rules_initialized", false)) {
@@ -526,6 +543,82 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     fun clearLiveLogs() {
         VpnRuntimeBus.clearLogs()
         _snackbarMessage.value = s(R.string.snackbar_logs_cleared)
+    }
+
+    // ---- Developer Mode & Extended Logs ----
+
+    fun enableDeveloperMode() {
+        if (_developerMode.value) {
+            _snackbarMessage.value = s(R.string.dev_mode_already_enabled)
+            return
+        }
+        _developerMode.value = true
+        VpnRuntimeBus.developerMode = true
+        DevDiagnosticsLog.enabled = _extendedLogs.value
+        prefs.edit().putBoolean("developer_mode", true).apply()
+        _snackbarMessage.value = s(R.string.dev_mode_enabled)
+    }
+
+    fun disableDeveloperMode() {
+        _developerMode.value = false
+        _extendedLogs.value = false
+        val channelChanged = _updateChannel.value != UpdateChannel.STABLE
+        _updateChannel.value = UpdateChannel.STABLE
+        VpnRuntimeBus.developerMode = false
+        VpnRuntimeBus.extendedLogs = false
+        DevDiagnosticsLog.enabled = false
+        prefs.edit()
+            .putBoolean("developer_mode", false)
+            .putBoolean("extended_logs", false)
+            .putString("update_channel", UpdateChannel.STABLE.name)
+            .apply()
+        _snackbarMessage.value = s(R.string.dev_mode_disabled)
+        if (channelChanged && _autoCheckUpdates.value) {
+            checkForUpdates(force = true)
+        }
+    }
+
+    fun setExtendedLogs(enabled: Boolean) {
+        _extendedLogs.value = enabled
+        VpnRuntimeBus.extendedLogs = enabled
+        DevDiagnosticsLog.enabled = _developerMode.value && enabled
+        prefs.edit().putBoolean("extended_logs", enabled).apply()
+    }
+
+    fun clearDevLogs() {
+        DevDiagnosticsLog.clear()
+        _snackbarMessage.value = s(R.string.dev_logs_cleared)
+    }
+
+    fun setUpdateChannel(channel: UpdateChannel) {
+        if (_updateChannel.value == channel) return
+        _updateChannel.value = channel
+        prefs.edit().putString("update_channel", channel.name).apply()
+        checkForUpdates(force = true)
+    }
+
+    fun exportDiagnosticLogs() {
+        viewModelScope.launch {
+            val activeProfile = profiles.value.firstOrNull { it.isActive } ?: VpnRuntimeBus.activeProfile
+            val exportText = withContext(Dispatchers.Default) {
+                DevDiagnosticsLog.buildExportText(
+                    appVersion = appVersion,
+                    updateChannel = _updateChannel.value,
+                    operatingMode = _operatingMode.value,
+                    vpnDnsSettings = _vpnDnsSettings.value,
+                    disableIpv6 = _disableIpv6.value,
+                    activeProfile = activeProfile,
+                    liveLogs = VpnRuntimeBus.liveLogs.value
+                )
+            }
+            val result = withContext(Dispatchers.IO) {
+                DevDiagnosticsLog.exportAndShare(getApplication(), exportText)
+            }
+            result.onFailure { err ->
+                val msg = err.localizedMessage?.takeIf { it.isNotBlank() } ?: err::class.java.simpleName
+                _snackbarMessage.value = s(R.string.dev_export_logs_error, msg)
+            }
+        }
     }
 
     // ---- Theme, Language & Strategy ----
@@ -898,7 +991,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         updateJob?.cancel()
         _updateState.value = AppUpdateState.Checking
         updateJob = viewModelScope.launch {
-            val result = AppUpdateManager.checkForUpdate(getApplication(), appVersion)
+            val result = AppUpdateManager.checkForUpdate(
+                context = getApplication(),
+                currentVersion = appVersion,
+                channel = _updateChannel.value
+            )
             _updateState.value = result
             if (result is AppUpdateState.UpdateAvailable) {
                 _updateBannerDismissed.value = false

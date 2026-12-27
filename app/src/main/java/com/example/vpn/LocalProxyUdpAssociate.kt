@@ -459,7 +459,8 @@ internal fun handleSocks5UdpAssociate(
                         val dnsServerIp = parsed.dstHost.takeIf { parsed.dstIpBytes != null }
                             ?: profile.dnsServer.trim().ifBlank { "1.1.1.1" }
                         scope.launch(dispatcher) {
-                            val resp = runCatching {
+                            val domainHint = PacketParser.extractDnsQueryDomain(parsed.payload) ?: parsed.dstHost
+                            val resp = try {
                                 TrustTunnelProtocolClient.resolveDnsOverTunnel(
                                     profile = profile,
                                     dnsServerIp = dnsServerIp,
@@ -467,18 +468,51 @@ internal fun handleSocks5UdpAssociate(
                                     protectSocket = null,
                                     ipv4Only = disableIpv6
                                 )
-                            }.onFailure { err ->
-                                if (VpnRuntimeBus.logSettings.enabled) {
-                                    VpnRuntimeBus.addLog(
-                                        targetHost = parsed.dstHost,
-                                        dstIp = dnsServerIp,
-                                        dstPort = 53,
-                                        protocol = RouteProtocol.UDP,
-                                        action = RouteAction.BLOCK,
-                                        matchedRule = "ERR DNS: ${TrustTunnelProtocolClient.friendlyTlsError(err).take(90)}"
-                                    )
+                            } catch (firstErr: Exception) {
+                                val msg = firstErr.message.orEmpty()
+                                val shouldRetryDedicated = msg.contains("HTTP/2 connection closed", ignoreCase = true) ||
+                                    msg.contains("Connection reset", ignoreCase = true) ||
+                                    msg.contains("broken pipe", ignoreCase = true) ||
+                                    TrustTunnelProtocolClient.isRstStreamError(firstErr)
+                                if (shouldRetryDedicated) {
+                                    DevDiagnosticsLog.d("PROXY-DNS", "pooled fail $dnsServerIp ($domainHint): $msg -> retry dedicated")
+                                    runCatching {
+                                        TrustTunnelProtocolClient.resolveDnsOverTunnel(
+                                            profile = profile,
+                                            dnsServerIp = dnsServerIp,
+                                            queryPayload = parsed.payload,
+                                            protectSocket = null,
+                                            ipv4Only = disableIpv6,
+                                            poolScopeKey = null
+                                        )
+                                    }.onFailure { err2 ->
+                                        DevDiagnosticsLog.d("PROXY-DNS", "dedicated retry fail $dnsServerIp ($domainHint): ${err2.message}")
+                                        if (VpnRuntimeBus.logSettings.enabled) {
+                                            VpnRuntimeBus.addLog(
+                                                targetHost = parsed.dstHost,
+                                                dstIp = dnsServerIp,
+                                                dstPort = 53,
+                                                protocol = RouteProtocol.UDP,
+                                                action = RouteAction.BLOCK,
+                                                matchedRule = "ERR DNS: ${TrustTunnelProtocolClient.friendlyTlsError(err2).take(90)}"
+                                            )
+                                        }
+                                    }.getOrNull()
+                                } else {
+                                    DevDiagnosticsLog.d("PROXY-DNS", "fail $dnsServerIp ($domainHint): $msg")
+                                    if (VpnRuntimeBus.logSettings.enabled) {
+                                        VpnRuntimeBus.addLog(
+                                            targetHost = parsed.dstHost,
+                                            dstIp = dnsServerIp,
+                                            dstPort = 53,
+                                            protocol = RouteProtocol.UDP,
+                                            action = RouteAction.BLOCK,
+                                            matchedRule = "ERR DNS: ${TrustTunnelProtocolClient.friendlyTlsError(firstErr).take(90)}"
+                                        )
+                                    }
+                                    null
                                 }
-                            }.getOrNull() ?: return@launch
+                            } ?: return@launch
                             val replySrcIp = parsed.dstIpBytes ?: runCatching { InetAddress.getByName(dnsServerIp).address }.getOrNull()
                                 ?: byteArrayOf(1, 1, 1, 1)
                             sendBack(sender, replySrcIp, parsed.dstPort, resp)

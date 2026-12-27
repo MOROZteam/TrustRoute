@@ -424,4 +424,28 @@
     <string name="settings_sniffing_subtitle">Detect domain names from TLS SNI and HTTP Host headers for routing</string>
     <string name="settings_resolve_server_title">Resolve on server</string>
     <string name="settings_resolve_server_subtitle">Send domain names to TrustTunnel instead of locally resolved IPs</string>
+
+    <!-- Developer Mode, Extended Logs & Update Channel -->
+    <string name="settings_section_developer">Developer Mode</string>
+    <string name="dev_mode_taps_remaining">%1$d more taps to enable developer mode</string>
+    <string name="dev_mode_enabled">Developer mode enabled</string>
+    <string name="dev_mode_already_enabled">Developer mode is already enabled</string>
+    <string name="dev_mode_disabled">Developer mode disabled</string>
+    <string name="dev_mode_disable_button">Disable developer mode</string>
+    <string name="dev_badge">DEV</string>
+    <string name="dev_extended_logs_title">Extended diagnostic logs</string>
+    <string name="dev_extended_logs_subtitle">Record HTTP/2, TLS, pool, DNS, and proxy diagnostics (secrets redacted)</string>
+    <string name="dev_clear_logs_button">Clear diagnostic logs</string>
+    <string name="dev_logs_cleared">Diagnostic logs cleared</string>
+    <string name="dev_export_logs_button">Export logs</string>
+    <string name="cd_export_logs">Export and share logs</string>
+    <string name="dev_export_logs_title">Share TrustRoute logs</string>
+    <string name="dev_export_logs_subject">TrustRoute diagnostic logs</string>
+    <string name="dev_export_logs_error">Failed to export logs: %1$s</string>
+    <string name="settings_update_channel_label">Update channel</string>
+    <string name="update_channel_stable">Stable</string>
+    <string name="update_channel_dev">Dev</string>
+    <string name="update_channel_stable_hint">Receive official stable GitHub releases only</string>
+    <string name="update_channel_dev_hint">Include dev builds and pre-releases from GitHub</string>
+    <string name="changelog_badge_prerelease">Pre-release</string>
 </resources>

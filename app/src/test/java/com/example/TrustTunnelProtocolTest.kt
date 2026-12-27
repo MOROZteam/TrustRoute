@@ -1415,4 +1415,95 @@ class TrustTunnelProtocolTest {
         assertFalse(PacketParser.isUsablePublicIpv4("224.0.0.1"))
         assertFalse(PacketParser.isUsablePublicIpv4("dns.cloudflare.com"))
     }
+
+    @Test(timeout = 5_000)
+    fun http2ReusedStreamServerCloseTriggersRetryableUnavailable() {
+        val server = java.net.ServerSocket(0)
+        val serverThread = Thread {
+            server.accept().use { sock ->
+                val ins = DataInputStream(sock.getInputStream())
+                val outs = sock.getOutputStream()
+                ins.readFully(ByteArray(24)) // client preface
+                // Send empty SETTINGS frame
+                outs.write(byteArrayOf(0, 0, 0, 0x4, 0, 0, 0, 0, 0))
+                outs.flush()
+                // Wait for HEADERS frame then abruptly close the TCP socket
+                val hdr = ByteArray(9)
+                while (true) {
+                    try {
+                        ins.readFully(hdr)
+                        val len = ((hdr[0].toInt() and 0xFF) shl 16) or ((hdr[1].toInt() and 0xFF) shl 8) or (hdr[2].toInt() and 0xFF)
+                        val type = hdr[3].toInt() and 0xFF
+                        if (len > 0) ins.readFully(ByteArray(len))
+                        if (type == 0x1) {
+                            break // Abruptly drop socket before sending response headers
+                        }
+                    } catch (_: Exception) {
+                        break
+                    }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val clientSock = java.net.Socket("127.0.0.1", server.localPort)
+        val conn = com.example.vpn.Http2MultiplexedConnection(clientSock)
+        try {
+            conn.start()
+            var unavailable: com.example.vpn.Http2ConnectionPool.ConnectionUnavailableException? = null
+            try {
+                conn.openStream("1.1.1.1:53", null, null, 5_000, isReused = true)
+            } catch (e: com.example.vpn.Http2ConnectionPool.ConnectionUnavailableException) {
+                unavailable = e
+            }
+            assertNotNull(
+                "Abrupt EOF while awaiting headers must throw ConnectionUnavailableException for pool retry",
+                unavailable
+            )
+            assertTrue("Closed connection must be evicted from pool", unavailable!!.shouldCloseConnection)
+        } finally {
+            conn.close()
+            server.close()
+            serverThread.join(1_000)
+        }
+    }
+
+    @Test
+    fun devDiagnosticsLogRedactsSecretsAndExportsSafeSummary() {
+        val raw1 = "CONNECT example.com:443 Proxy-Authorization: Basic dXNlcjpzZWNyZXQ= done"
+        val safe1 = com.example.vpn.DevDiagnosticsLog.redactSecrets(raw1)
+        assertFalse(safe1.contains("dXNlcjpzZWNyZXQ="))
+        assertTrue(safe1.contains("[REDACTED]"))
+
+        val raw2 = "Authorization: Bearer eyJhbGciOiJIUzI1NiJ9.secret"
+        val safe2 = com.example.vpn.DevDiagnosticsLog.redactSecrets(raw2)
+        assertFalse(safe2.contains("eyJhbGciOiJIUzI1NiJ9"))
+        assertTrue(safe2.contains("[REDACTED]"))
+
+        val profile = com.example.vpn.TrustTunnelProfile(
+            name = "Test",
+            hostname = "vpn.example.com",
+            address = "1.2.3.4",
+            port = 443,
+            username = "super_secret_user",
+            password = "super_secret_password",
+            certificateDerBase64 = "CERTDATA_SHOULD_NOT_EXPORT"
+        )
+        val export = com.example.vpn.DevDiagnosticsLog.buildExportText(
+            appVersion = "1.4.5",
+            updateChannel = com.example.update.UpdateChannel.DEV,
+            operatingMode = com.example.vpn.OperatingMode.LOCAL_PROXY,
+            vpnDnsSettings = com.example.vpn.VpnDnsSettings(),
+            disableIpv6 = false,
+            activeProfile = profile,
+            liveLogs = emptyList(),
+            devEntries = listOf(
+                com.example.vpn.DevLogEntry(1L, 1_700_000_000_000L, "H2", "test event")
+            )
+        )
+        assertTrue(export.contains("Update Channel: DEV"))
+        assertTrue(export.contains("[H2] test event"))
+        assertFalse(export.contains("super_secret_user"))
+        assertFalse(export.contains("super_secret_password"))
+        assertFalse(export.contains("CERTDATA_SHOULD_NOT_EXPORT"))
+    }
 }

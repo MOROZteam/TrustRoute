@@ -804,8 +804,10 @@ object TrustTunnelProtocolClient {
 
         return try {
             if (alpn == "h2") {
+                DevDiagnosticsLog.d("TT-TCP", "dedicated h2 CONNECT $authority")
                 val h2 = Http2ConnectTunnelStream(sslSocket)
                 val status = h2.handshake(authority, authHeader, padding)
+                DevDiagnosticsLog.d("TT-TCP", "dedicated h2 CONNECT $authority -> $status")
                 if (status != "200") {
                     h2.close()
                     throw IOException("TrustTunnel h2 CONNECT $authority -> $status")
@@ -813,7 +815,9 @@ object TrustTunnelProtocolClient {
                 sslSocket.soTimeout = readTimeoutMs
                 h2
             } else {
+                DevDiagnosticsLog.d("TT-TCP", "http/1.1 CONNECT $authority (alpn=$alpn)")
                 val statusLine = sendHttp1ConnectHandshake(sslSocket, authority, authHeader, padding)
+                DevDiagnosticsLog.d("TT-TCP", "http/1.1 CONNECT $authority -> $statusLine")
                 if (!statusLine.contains(" 200 ") && !statusLine.endsWith(" 200")) {
                     sslSocket.close()
                     throw IOException("TrustTunnel http/1.1 CONNECT $authority -> $statusLine")
@@ -1036,16 +1040,19 @@ object TrustTunnelProtocolClient {
         dnsServerIp: String,
         queryPayload: ByteArray,
         protectSocket: ((Socket) -> Boolean)? = null,
-        ipv4Only: Boolean = false
+        ipv4Only: Boolean = false,
+        poolScopeKey: String? = if (protectSocket != null) "vpn" else "proxy"
     ): ByteArray {
         val effectiveDns = if (ipv4Only && isIpv6Literal(dnsServerIp)) "1.1.1.1" else dnsServerIp
+        val startedAt = System.currentTimeMillis()
         openTcpTunnel(
             profile = profile,
             dstHost = effectiveDns,
             dstPort = 53,
             protectSocket = protectSocket,
             ipv4Only = ipv4Only,
-            readTimeoutMs = DNS_READ_TIMEOUT_MS
+            readTimeoutMs = DNS_READ_TIMEOUT_MS,
+            poolScopeKey = poolScopeKey
         ).use { stream ->
             val frame = ByteArray(2 + queryPayload.size)
             frame[0] = ((queryPayload.size ushr 8) and 0xFF).toByte()
@@ -1058,6 +1065,7 @@ object TrustTunnelProtocolClient {
             val respLen = dis.readUnsignedShort()
             val resp = ByteArray(respLen)
             dis.readFully(resp)
+            DevDiagnosticsLog.d("TT-DNS", "tcp:53 $effectiveDns ok ${resp.size}B in ${System.currentTimeMillis() - startedAt}ms pooled=${poolScopeKey != null}")
             return resp
         }
     }

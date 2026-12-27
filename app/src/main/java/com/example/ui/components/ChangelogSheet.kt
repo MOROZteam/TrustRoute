@@ -66,6 +66,7 @@ private sealed interface ChangelogUiState {
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ChangelogSheet(
+    includePrereleases: Boolean = false,
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -80,7 +81,7 @@ fun ChangelogSheet(
     fun loadChangelog() {
         uiState = ChangelogUiState.Loading
         scope.launch {
-            AppUpdateManager.fetchReleasesChangelog(context)
+            AppUpdateManager.fetchReleasesChangelog(context, includePrereleases = includePrereleases)
                 .onSuccess { list ->
                     uiState = ChangelogUiState.Loaded(list)
                 }
@@ -91,7 +92,7 @@ fun ChangelogSheet(
         }
     }
 
-    LaunchedEffect(Unit) {
+    LaunchedEffect(includePrereleases) {
         loadChangelog()
     }
 
@@ -380,6 +381,20 @@ private fun ReleaseChangelogCard(
                             text = stringResource(R.string.changelog_badge_latest),
                             style = MaterialTheme.typography.labelSmall,
                             color = routeColors.direct,
+                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
+                        )
+                    }
+                }
+                if (release.isPrerelease) {
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Surface(
+                        shape = RoundedCornerShape(8.dp),
+                        color = routeColors.proxy.copy(alpha = 0.16f)
+                    ) {
+                        Text(
+                            text = stringResource(R.string.changelog_badge_prerelease),
+                            style = MaterialTheme.typography.labelSmall,
+                            color = routeColors.proxy,
                             modifier = Modifier.padding(horizontal = 7.dp, vertical = 3.dp)
                         )
                     }

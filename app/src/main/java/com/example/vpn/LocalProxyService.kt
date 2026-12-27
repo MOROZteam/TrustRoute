@@ -779,10 +779,12 @@ class LocalProxyService : Service() {
             val cached = domainIpv4RetryCache[cacheKey]
             if (cached != null) {
                 if (cached.expiresAtMs > System.currentTimeMillis() && cached.ipv4 != null) {
+                    DevDiagnosticsLog.d("PROXY", "retry-cache hit $primaryHost:$dstPort -> ${cached.ipv4}")
                     try {
                         val stream = TrustTunnelProtocolClient.openTcpTunnel(profile, cached.ipv4, dstPort, ipv4Only = disableIpv6)
                         return stream to true
                     } catch (cachedErr: Exception) {
+                        DevDiagnosticsLog.d("PROXY", "retry-cache fail $primaryHost -> ${cached.ipv4}: ${cachedErr.message}")
                         if (!TrustTunnelProtocolClient.isRetryableConnectError(cachedErr)) throw cachedErr
                         domainIpv4RetryCache.remove(cacheKey, cached)
                     }
@@ -796,12 +798,14 @@ class LocalProxyService : Service() {
             val stream = TrustTunnelProtocolClient.openTcpTunnel(profile, primaryHost, dstPort, ipv4Only = disableIpv6)
             return stream to false
         } catch (e: Exception) {
+            DevDiagnosticsLog.d("PROXY", "connect fail $primaryHost:$dstPort: ${e.message}")
             e
         }
 
         if (!TrustTunnelProtocolClient.isRetryableConnectError(firstErr)) throw firstErr
 
         if (secondaryHost != primaryHost) {
+            DevDiagnosticsLog.d("PROXY", "retry alt $primaryHost -> $secondaryHost:$dstPort")
             val stream = TrustTunnelProtocolClient.openTcpTunnel(profile, secondaryHost, dstPort, ipv4Only = disableIpv6)
             return stream to (IpParser.parseIpBytes(secondaryHost) != null)
         }
@@ -811,17 +815,21 @@ class LocalProxyService : Service() {
         val now = System.currentTimeMillis()
         val negCached = domainIpv4RetryCache[cacheKey]
         if (negCached != null && negCached.ipv4 == null && negCached.expiresAtMs > now) {
+            DevDiagnosticsLog.d("PROXY", "neg-cache skip ipv4 fallback for $primaryHost")
             throw firstErr
         }
 
         val (candidates, ttlSec) = resolveFallbackIpv4s(profile, primaryHost, disableIpv6)
+        DevDiagnosticsLog.d("PROXY", "ipv4 fallback $primaryHost candidates=$candidates ttl=${ttlSec}s")
         var lastErr: Exception = firstErr
         for (ip in candidates.take(MAX_FALLBACK_IPV4_ATTEMPTS)) {
             try {
                 val stream = TrustTunnelProtocolClient.openTcpTunnel(profile, ip, dstPort, ipv4Only = disableIpv6)
                 cacheDomainIpv4Fallback(cacheKey, ip, ttlSec.coerceIn(30L, 300L) * 1_000L)
+                DevDiagnosticsLog.d("PROXY", "ipv4 fallback ok $primaryHost -> $ip:$dstPort")
                 return stream to true
             } catch (e: Exception) {
+                DevDiagnosticsLog.d("PROXY", "ipv4 fallback fail $primaryHost -> $ip:$dstPort: ${e.message}")
                 lastErr = e
                 if (!TrustTunnelProtocolClient.isRetryableConnectError(e)) break
             }

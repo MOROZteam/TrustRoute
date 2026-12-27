@@ -25,6 +25,11 @@ data class ApkAsset(
     val sizeBytes: Long
 )
 
+enum class UpdateChannel {
+    STABLE,
+    DEV
+}
+
 data class GitHubReleaseInfo(
     val tagName: String,
     val versionName: String,
@@ -32,7 +37,8 @@ data class GitHubReleaseInfo(
     val notes: String,
     val htmlUrl: String,
     val publishedAt: String?,
-    val apkAsset: ApkAsset?
+    val apkAsset: ApkAsset?,
+    val isPrerelease: Boolean = false
 )
 
 sealed interface AppUpdateState {
@@ -97,12 +103,14 @@ object AppUpdateManager {
 
     suspend fun checkForUpdate(
         context: Context,
-        currentVersion: String = readAppVersion(context)
+        currentVersion: String = readAppVersion(context),
+        channel: UpdateChannel = UpdateChannel.STABLE
     ): AppUpdateState = withContext(Dispatchers.IO) {
         val lCtx = LocaleHelper.wrapContext(context)
         try {
+            val apiUrl = if (channel == UpdateChannel.DEV) ALL_RELEASES_API_URL else LATEST_RELEASE_API_URL
             val request = Request.Builder()
-                .url(LATEST_RELEASE_API_URL)
+                .url(apiUrl)
                 .header("Accept", "application/vnd.github+json")
                 .header("X-GitHub-Api-Version", "2022-11-28")
                 .header("User-Agent", "TrustRoute/$currentVersion")
@@ -132,8 +140,11 @@ object AppUpdateManager {
                     return@withContext AppUpdateState.Error(lCtx.getString(R.string.update_err_empty))
                 }
 
-                val release = parseLatestReleaseJson(bodyString)
-                    ?: return@withContext AppUpdateState.NoReleasesYet(currentVersion)
+                val release = if (channel == UpdateChannel.DEV) {
+                    selectLatestReleaseForChannel(parseReleasesArrayJson(bodyString), channel)
+                } else {
+                    parseLatestReleaseJson(bodyString)
+                } ?: return@withContext AppUpdateState.NoReleasesYet(currentVersion)
 
                 if (isNewerVersion(release.versionName, currentVersion)) {
                     AppUpdateState.UpdateAvailable(currentVersion = currentVersion, release = release)
@@ -151,7 +162,8 @@ object AppUpdateManager {
     }
 
     suspend fun fetchReleasesChangelog(
-        context: Context
+        context: Context,
+        includePrereleases: Boolean = false
     ): Result<List<GitHubReleaseInfo>> = withContext(Dispatchers.IO) {
         val lCtx = LocaleHelper.wrapContext(context)
         val currentVersion = readAppVersion(context)
@@ -189,7 +201,9 @@ object AppUpdateManager {
                     )
                 }
 
-                Result.success(parseReleasesArrayJson(bodyString))
+                val releases = parseReleasesArrayJson(bodyString)
+                    .filter { includePrereleases || !it.isPrerelease }
+                Result.success(releases)
             }
         } catch (e: kotlinx.coroutines.CancellationException) {
             throw e
@@ -358,6 +372,12 @@ object AppUpdateManager {
 
         val preferredApk = selectPreferredApk(apkCandidates)
 
+        val isPrerelease = obj.optBoolean("prerelease", false) ||
+            tagName.contains("-dev", ignoreCase = true) ||
+            tagName.contains("-alpha", ignoreCase = true) ||
+            tagName.contains("-beta", ignoreCase = true) ||
+            tagName.contains("-rc", ignoreCase = true)
+
         return GitHubReleaseInfo(
             tagName = tagName,
             versionName = normalizedVersion,
@@ -365,8 +385,28 @@ object AppUpdateManager {
             notes = notes,
             htmlUrl = htmlUrl,
             publishedAt = publishedAt,
-            apkAsset = preferredApk
+            apkAsset = preferredApk,
+            isPrerelease = isPrerelease
         )
+    }
+
+    internal fun selectLatestReleaseForChannel(
+        releases: List<GitHubReleaseInfo>,
+        channel: UpdateChannel
+    ): GitHubReleaseInfo? {
+        val candidates = when (channel) {
+            UpdateChannel.STABLE -> releases.filter { !it.isPrerelease }
+            UpdateChannel.DEV -> releases
+        }
+        if (candidates.isEmpty()) return null
+        return candidates.reduce { best, candidate ->
+            when {
+                isNewerVersion(candidate.versionName, best.versionName) -> candidate
+                isNewerVersion(best.versionName, candidate.versionName) -> best
+                (candidate.publishedAt ?: "") > (best.publishedAt ?: "") -> candidate
+                else -> best
+            }
+        }
     }
 
     internal fun selectPreferredApk(candidates: List<ApkAsset>): ApkAsset? {

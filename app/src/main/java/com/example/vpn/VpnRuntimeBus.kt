@@ -39,6 +39,12 @@ object VpnRuntimeBus {
     var vpnDnsSettings: VpnDnsSettings = VpnDnsSettings()
 
     @Volatile
+    var developerMode: Boolean = false
+
+    @Volatile
+    var extendedLogs: Boolean = false
+
+    @Volatile
     var isUiVisible: Boolean = false
         private set
 
@@ -128,6 +134,9 @@ object VpnRuntimeBus {
         uiBackgrounded = !visible
         if (visible) {
             flushLogsIfDirty()
+            if (DevDiagnosticsLog.enabled) {
+                DevDiagnosticsLog.flushToUi()
+            }
             // Immediately publish latest accumulated counters when returning to foreground
             publishSnapshotIfDirty()
             wakeTicker()

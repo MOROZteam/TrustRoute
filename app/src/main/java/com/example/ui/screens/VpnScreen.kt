@@ -50,6 +50,7 @@ import androidx.compose.material.icons.rounded.PowerSettingsNew
 import androidx.compose.material.icons.rounded.QrCodeScanner
 import androidx.compose.material.icons.rounded.Security
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Shield
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.AlertDialog
@@ -161,7 +162,10 @@ fun VpnScreen(
     onCancelUpdateDownload: (GitHubReleaseInfo) -> Unit,
     onInstallUpdate: (File, GitHubReleaseInfo) -> Unit,
     onOpenUpdateDetails: () -> Unit,
-    onDismissUpdateBanner: () -> Unit
+    onDismissUpdateBanner: () -> Unit,
+    developerMode: Boolean = false,
+    extendedLogs: Boolean = false,
+    onExportLogs: () -> Unit = {}
 ) {
     val routeColors = LocalRouteColors.current
     val context = LocalContext.current
@@ -667,6 +671,17 @@ fun VpnScreen(
                             Icons.Rounded.Tune,
                             contentDescription = stringResource(R.string.cd_log_settings)
                         )
+                    }
+                    if (liveLogs.isNotEmpty() || (developerMode && extendedLogs)) {
+                        IconButton(
+                            onClick = onExportLogs,
+                            modifier = Modifier.testTag("export_logs_button")
+                        ) {
+                            Icon(
+                                Icons.Rounded.Share,
+                                contentDescription = stringResource(R.string.cd_export_logs)
+                            )
+                        }
                     }
                     if (liveLogs.isNotEmpty()) {
                         IconButton(onClick = onClearLogs) {

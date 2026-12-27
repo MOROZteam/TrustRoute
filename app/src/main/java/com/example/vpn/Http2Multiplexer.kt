@@ -90,27 +90,32 @@ object Http2ConnectionPool {
         // Fast path: reuse an existing healthy multiplexed h2 connection
         val existing = pickHealthyConnection(key)
         if (existing != null) {
+            DevDiagnosticsLog.d("H2-POOL", "reuse scope=$scopeKey auth=$authority active=${existing.activeStreamCount}")
             try {
                 val stream = existing.openStream(authority, authHeader, paddingHeader, readTimeoutMs, isReused = true)
                 if (stream != null) return stream
             } catch (e: StreamRejectedOnReusedConnectionException) {
+                DevDiagnosticsLog.d("H2-POOL", "reused rejected auth=$authority refusedMux=${e.isRefusedMultiplex} err=${e.cause?.message ?: e.message}")
                 // Server rejected a multiplexed stream (>1): fall back cleanly for this endpoint
                 if (e.isRefusedMultiplex) {
                     singleStreamOnlyCache[key] = System.currentTimeMillis() + SINGLE_STREAM_CACHE_TTL_MS
                 }
                 throw e.cause ?: IOException(e.message)
             } catch (e: ConnectionUnavailableException) {
+                DevDiagnosticsLog.d("H2-POOL", "reused unavailable auth=$authority closeConn=${e.shouldCloseConnection} err=${e.cause?.message ?: e.message}")
                 if (e.shouldCloseConnection) {
                     removeConnection(key, existing)
-                    runCatching { existing.close() }
+                    runCatching { existing.close("reused stream unavailable: ${e.cause?.message ?: e.message}") }
                 }
                 // Fall through and open a fresh connection once
             }
         }
 
         // Slow path: establish one new TLS + h2 connection and register it in the pool
+        DevDiagnosticsLog.d("H2-POOL", "new socket scope=$scopeKey host=${key.host}:${key.port} sni=${key.sni} auth=$authority")
         val sslSocket = socketOpener()
         val alpn = TlsAlpnCompat.getApplicationProtocol(sslSocket)
+        DevDiagnosticsLog.d("H2-POOL", "tls ready host=${key.host}:${key.port} alpn=$alpn proto=${sslSocket.session?.protocol}")
         if (alpn != "h2") {
             nonH2Cache[key] = System.currentTimeMillis() + NON_H2_CACHE_TTL_MS
             return SocketTunnelStream(sslSocket).also {
@@ -137,7 +142,7 @@ object Http2ConnectionPool {
         } catch (e: Exception) {
             if (e is ConnectionUnavailableException) {
                 removeConnection(key, conn)
-                conn.close()
+                conn.close("new stream open failed: ${e.cause?.message ?: e.message}")
                 throw e.cause ?: IOException("HTTP/2 stream open failed")
             }
             if (e is StreamRejectedOnReusedConnectionException) {
@@ -255,6 +260,8 @@ internal class Http2MultiplexedConnection(
     private var idleCloseFuture: ScheduledFuture<*>? = null
 
     private val streams = ConcurrentHashMap<Int, MultiplexedStream>()
+    @Volatile
+    private var closeReason: String = "HTTP/2 connection closed"
 
     @Volatile
     private var maxConcurrentStreams = 100
@@ -363,17 +370,20 @@ internal class Http2MultiplexedConnection(
             throw Http2ConnectionPool.ConnectionUnavailableException(e)
         }
 
+        DevDiagnosticsLog.d("H2", "-> HEADERS sId=$sId auth=$authority reused=$isReused pad=${!paddingHeader.isNullOrBlank()}")
         val headersTimeoutMs = if (isReused && sId > 1) REUSED_HANDSHAKE_TIMEOUT_MS else HANDSHAKE_TIMEOUT_MS
         val status = try {
             stream.awaitHeaders(headersTimeoutMs)
         } catch (e: Exception) {
             removeStream(sId)
+            DevDiagnosticsLog.d("H2", "<- OPEN_ERR sId=$sId auth=$authority reused=$isReused err=${e.javaClass.simpleName}: ${e.message}")
             if (e is Http2ConnectionPool.ConnectionUnavailableException) throw e
             val isRefused = e is RstStreamException && (e.code == ERR_REFUSED_STREAM || e.code == ERR_ENHANCE_YOUR_CALM)
             val isRetryableReusedReset = isReused && sId > 1 && e is RstStreamException &&
                 (e.code == ERR_NO_ERROR || e.code == ERR_INTERNAL_ERROR || e.code == ERR_CANCEL)
-            if (isReused && sId > 1 && e is java.net.SocketTimeoutException) {
-                // Silently dropped NAT / half-open pooled connection: evict and transparently retry on a fresh socket
+            val isConnClosedOnReused = isReused && sId > 1 && (closed.get() || draining.get() || e.message?.contains("HTTP/2 connection closed") == true)
+            if (isReused && sId > 1 && (e is java.net.SocketTimeoutException || isConnClosedOnReused)) {
+                // Dead/dropped/server-closed reused connection: evict and transparently retry on a fresh socket
                 throw Http2ConnectionPool.ConnectionUnavailableException(e, shouldCloseConnection = true)
             }
             if (isRetryableReusedReset) {
@@ -391,6 +401,7 @@ internal class Http2MultiplexedConnection(
             }
             throw e
         }
+        DevDiagnosticsLog.d("H2", "<- HEADERS sId=$sId auth=$authority status=$status")
 
         if (status != "200") {
             removeStream(sId)
@@ -407,6 +418,7 @@ internal class Http2MultiplexedConnection(
         var contStreamId = -1
         var contFlags = 0
         val contBuf = ByteArrayOutputStream()
+        var exitReason = "EOF"
         try {
             while (!closed.get()) {
                 val frame = readFrame() ?: break
@@ -423,7 +435,7 @@ internal class Http2MultiplexedConnection(
                         }
                         continue
                     } else {
-                        // Protocol error on continuation framing
+                        exitReason = "continuation protocol error (got type=${frame.type} sid=${frame.streamId})"
                         break
                     }
                 }
@@ -470,6 +482,7 @@ internal class Http2MultiplexedConnection(
                     TYPE_SETTINGS -> {
                         if ((frame.flags and FLAG_ACK) == 0) {
                             applyPeerSettings(frame.payload)
+                            DevDiagnosticsLog.d("H2", "<- SETTINGS maxConc=$maxConcurrentStreams initWin=$peerInitialWindowSize")
                             runCatching { sendFrameAndFlush(TYPE_SETTINGS, FLAG_ACK, 0, EMPTY, 0, 0) }
                         }
                     }
@@ -482,27 +495,36 @@ internal class Http2MultiplexedConnection(
                         val code = if (frame.payload.size >= 4) {
                             ByteBuffer.wrap(frame.payload).order(ByteOrder.BIG_ENDIAN).int
                         } else -1
+                        DevDiagnosticsLog.d("H2", "<- RST_STREAM sId=${frame.streamId} code=$code")
                         streams[frame.streamId]?.onRemoteReset(code)
                     }
                     TYPE_GOAWAY -> {
                         val lastStream = if (frame.payload.size >= 4) {
                             ByteBuffer.wrap(frame.payload).order(ByteOrder.BIG_ENDIAN).int and 0x7FFFFFFF
                         } else 0
+                        val errCode = if (frame.payload.size >= 8) {
+                            ByteBuffer.wrap(frame.payload, 4, 4).order(ByteOrder.BIG_ENDIAN).int
+                        } else 0
+                        DevDiagnosticsLog.d("H2", "<- GOAWAY lastStream=$lastStream errCode=$errCode active=${streams.size}")
                         draining.set(true)
                         // Fail only streams strictly above lastStreamId; active streams <= lastStreamId finish normally
                         for ((sid, st) in streams) {
                             if (sid > lastStream) {
-                                st.onConnectionFailed(Http2ConnectionPool.ConnectionUnavailableException())
+                                st.onConnectionFailed(Http2ConnectionPool.ConnectionUnavailableException(IOException("HTTP/2 GOAWAY (last=$lastStream, code=$errCode)")))
                             }
                         }
-                        if (streams.isEmpty()) break
+                        if (streams.isEmpty()) {
+                            exitReason = "GOAWAY(last=$lastStream, code=$errCode)"
+                            break
+                        }
                     }
                 }
             }
-        } catch (_: Exception) {
-            // Connection dropped
+        } catch (e: Exception) {
+            exitReason = "${e.javaClass.simpleName}: ${e.message}"
         } finally {
-            close()
+            DevDiagnosticsLog.d("H2", "readLoop exit reason=$exitReason active=${streams.size}")
+            close(exitReason)
         }
     }
 
@@ -579,8 +601,9 @@ internal class Http2MultiplexedConnection(
         }
     }
 
-    fun close() {
+    fun close(reason: String = "HTTP/2 connection closed") {
         if (closed.compareAndSet(false, true)) {
+            closeReason = reason
             draining.set(true)
             synchronized(writeLock) {
                 idleCloseFuture?.cancel(false)
@@ -588,7 +611,7 @@ internal class Http2MultiplexedConnection(
             }
             runCatching { socket.close() }
             synchronized(flowLock) { flowLock.notifyAll() }
-            val err = IOException("HTTP/2 connection closed")
+            val err = IOException("HTTP/2 connection closed ($reason)")
             for (st in streams.values) {
                 st.onConnectionFailed(err)
             }
@@ -689,9 +712,14 @@ internal class Http2MultiplexedConnection(
                     }
                     lock.wait(waitMs)
                 }
-                streamError?.let { throw it }
+                streamError?.let { err ->
+                    if (closed.get() && err !is Http2ConnectionPool.ConnectionUnavailableException && err !is RstStreamException) {
+                        throw Http2ConnectionPool.ConnectionUnavailableException(err, shouldCloseConnection = true)
+                    }
+                    throw err
+                }
                 if (closed.get() || localClosed) {
-                    throw Http2ConnectionPool.ConnectionUnavailableException()
+                    throw Http2ConnectionPool.ConnectionUnavailableException(IOException(closeReason))
                 }
                 return responseStatus.orEmpty()
             }

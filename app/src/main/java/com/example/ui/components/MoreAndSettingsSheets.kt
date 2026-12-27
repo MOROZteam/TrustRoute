@@ -24,6 +24,7 @@ import androidx.compose.material.icons.rounded.History
 import androidx.compose.material.icons.rounded.Info
 import androidx.compose.material.icons.rounded.Radar
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -56,6 +57,7 @@ import com.example.AppLanguage
 import com.example.R
 import com.example.ui.theme.JetBrainsMonoFamily
 import com.example.ui.theme.LocalRouteColors
+import com.example.update.UpdateChannel
 import com.example.vpn.LogLevel
 import com.example.vpn.LogSettings
 import com.example.vpn.OperatingMode
@@ -253,6 +255,10 @@ private fun MoreMenuRow(
 @Composable
 fun LogSettingsSheet(
     currentSettings: LogSettings,
+    developerMode: Boolean = false,
+    extendedLogs: Boolean = false,
+    onExtendedLogsChange: (Boolean) -> Unit = {},
+    onExportLogs: () -> Unit = {},
     onDismiss: () -> Unit,
     onSave: (LogSettings) -> Unit,
     onClearLogs: () -> Unit
@@ -428,7 +434,49 @@ fun LogSettingsSheet(
                 )
             }
 
+            if (developerMode) {
+                Spacer(modifier = Modifier.height(12.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            stringResource(R.string.dev_extended_logs_title),
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            stringResource(R.string.dev_extended_logs_subtitle),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Switch(
+                        checked = extendedLogs,
+                        onCheckedChange = onExtendedLogsChange,
+                        modifier = Modifier.testTag("log_settings_extended_switch")
+                    )
+                }
+            }
+
             Spacer(modifier = Modifier.height(14.dp))
+
+            OutlinedButton(
+                onClick = onExportLogs,
+                shape = RoundedCornerShape(12.dp),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(48.dp)
+                    .testTag("export_logs_settings_button")
+            ) {
+                Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(stringResource(R.string.dev_export_logs_button))
+            }
+
+            Spacer(modifier = Modifier.height(10.dp))
 
             OutlinedButton(
                 onClick = onClearLogs,
@@ -481,6 +529,9 @@ fun GeneralSettingsSheet(
     darkTheme: Boolean,
     autoCheckUpdates: Boolean,
     autoUpdateGeoAssets: Boolean,
+    developerMode: Boolean = false,
+    extendedLogs: Boolean = false,
+    updateChannel: UpdateChannel = UpdateChannel.STABLE,
     onDisableIpv6Change: (Boolean) -> Unit,
     onVpnDnsSettingsChange: (VpnDnsSettings) -> Unit,
     onOperatingModeChange: (OperatingMode) -> Unit,
@@ -488,6 +539,11 @@ fun GeneralSettingsSheet(
     onToggleTheme: () -> Unit,
     onAutoCheckUpdatesChange: (Boolean) -> Unit,
     onAutoUpdateGeoAssetsChange: (Boolean) -> Unit,
+    onExtendedLogsChange: (Boolean) -> Unit = {},
+    onUpdateChannelChange: (UpdateChannel) -> Unit = {},
+    onExportLogs: () -> Unit = {},
+    onClearDevLogs: () -> Unit = {},
+    onDisableDeveloperMode: () -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
@@ -886,6 +942,120 @@ fun GeneralSettingsSheet(
                     onCheckedChange = onAutoUpdateGeoAssetsChange,
                     modifier = Modifier.testTag("settings_geo_auto_update_switch")
                 )
+            }
+
+            if (developerMode) {
+                Spacer(modifier = Modifier.height(12.dp))
+                HorizontalDivider(color = LocalRouteColors.current.borderSubtle.copy(alpha = 0.5f))
+                Spacer(modifier = Modifier.height(12.dp))
+
+                Text(
+                    text = stringResource(R.string.settings_section_developer),
+                    style = MaterialTheme.typography.labelLarge,
+                    color = LocalRouteColors.current.proxy
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+
+                Text(
+                    text = stringResource(R.string.settings_update_channel_label),
+                    style = MaterialTheme.typography.titleSmall
+                )
+                Spacer(modifier = Modifier.height(6.dp))
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    FilterChip(
+                        selected = updateChannel == UpdateChannel.STABLE,
+                        onClick = { onUpdateChannelChange(UpdateChannel.STABLE) },
+                        label = { Text(stringResource(R.string.update_channel_stable)) },
+                        modifier = Modifier.testTag("settings_channel_stable_chip")
+                    )
+                    FilterChip(
+                        selected = updateChannel == UpdateChannel.DEV,
+                        onClick = { onUpdateChannelChange(UpdateChannel.DEV) },
+                        label = { Text(stringResource(R.string.update_channel_dev)) },
+                        modifier = Modifier.testTag("settings_channel_dev_chip")
+                    )
+                }
+                Text(
+                    text = stringResource(
+                        if (updateChannel == UpdateChannel.DEV) R.string.update_channel_dev_hint
+                        else R.string.update_channel_stable_hint
+                    ),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                )
+
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = stringResource(R.string.dev_extended_logs_title),
+                            style = MaterialTheme.typography.titleSmall
+                        )
+                        Text(
+                            text = stringResource(R.string.dev_extended_logs_subtitle),
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Switch(
+                        checked = extendedLogs,
+                        onCheckedChange = onExtendedLogsChange,
+                        modifier = Modifier.testTag("settings_extended_logs_switch")
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = onExportLogs,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("settings_export_logs_button")
+                ) {
+                    Icon(Icons.Rounded.Share, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(stringResource(R.string.dev_export_logs_button))
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onClearDevLogs,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("settings_clear_dev_logs_button")
+                ) {
+                    Icon(Icons.Rounded.DeleteSweep, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(stringResource(R.string.dev_clear_logs_button))
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                OutlinedButton(
+                    onClick = onDisableDeveloperMode,
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .testTag("settings_disable_dev_mode_button")
+                ) {
+                    Text(
+                        text = stringResource(R.string.dev_mode_disable_button),
+                        color = MaterialTheme.colorScheme.error
+                    )
+                }
             }
 
             Spacer(modifier = Modifier.height(18.dp))

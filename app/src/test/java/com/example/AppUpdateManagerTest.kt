@@ -178,4 +178,53 @@ class AppUpdateManagerTest {
         assertEquals("v1.1.0", releases[1].tagName)
         assertTrue(AppUpdateManager.parseReleasesArrayJson("[]").isEmpty())
     }
+
+    @Test
+    fun parseReleasesArrayJson_detectsPrereleaseByFlagAndTag() {
+        val jsonArray = """
+            [
+              {"tag_name": "v1.4.6-dev.3", "draft": false, "prerelease": false, "published_at": "2026-12-27T10:00:00Z", "assets": []},
+              {"tag_name": "v1.4.6-custom", "draft": false, "prerelease": true, "published_at": "2026-12-26T10:00:00Z", "assets": []},
+              {"tag_name": "v1.4.5", "draft": false, "prerelease": false, "published_at": "2026-12-25T10:00:00Z", "assets": []}
+            ]
+        """.trimIndent()
+
+        val releases = AppUpdateManager.parseReleasesArrayJson(jsonArray)
+        assertEquals(3, releases.size)
+        assertTrue(releases[0].isPrerelease)
+        assertTrue(releases[1].isPrerelease)
+        assertFalse(releases[2].isPrerelease)
+    }
+
+    @Test
+    fun selectLatestReleaseForChannel_separatesStableAndDev() {
+        val stable = com.example.update.GitHubReleaseInfo(
+            tagName = "v1.4.5",
+            versionName = "1.4.5",
+            releaseName = "1.4.5",
+            notes = "",
+            htmlUrl = AppUpdateManager.RELEASES_PAGE_URL,
+            publishedAt = "2026-12-25T10:00:00Z",
+            apkAsset = null,
+            isPrerelease = false
+        )
+        val dev1 = stable.copy(
+            tagName = "v1.4.6-dev.2",
+            versionName = "1.4.6-dev.2",
+            releaseName = "1.4.6-dev.2",
+            publishedAt = "2026-12-26T10:00:00Z",
+            isPrerelease = true
+        )
+        val dev2 = stable.copy(
+            tagName = "v1.4.6-dev.10",
+            versionName = "1.4.6-dev.10",
+            releaseName = "1.4.6-dev.10",
+            publishedAt = "2026-12-27T10:00:00Z",
+            isPrerelease = true
+        )
+        val all = listOf(dev1, stable, dev2)
+        assertEquals("v1.4.5", AppUpdateManager.selectLatestReleaseForChannel(all, com.example.update.UpdateChannel.STABLE)?.tagName)
+        assertEquals("v1.4.6-dev.10", AppUpdateManager.selectLatestReleaseForChannel(all, com.example.update.UpdateChannel.DEV)?.tagName)
+        assertNull(AppUpdateManager.selectLatestReleaseForChannel(listOf(dev1, dev2), com.example.update.UpdateChannel.STABLE))
+    }
 }

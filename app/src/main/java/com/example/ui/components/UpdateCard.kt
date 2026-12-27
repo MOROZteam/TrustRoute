@@ -127,17 +127,39 @@ fun UpdateBannerPlate(
                             )
                             Spacer(modifier = Modifier.width(10.dp))
                             Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = stringResource(
-                                        R.string.update_available_title,
-                                        state.release.tagName
-                                    ),
-                                    style = MaterialTheme.typography.titleSmall,
-                                    fontWeight = FontWeight.SemiBold,
-                                    color = MaterialTheme.colorScheme.onSurface,
-                                    maxLines = 1,
-                                    overflow = TextOverflow.Ellipsis
-                                )
+                                Row(
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Text(
+                                        text = stringResource(
+                                            R.string.update_available_title,
+                                            state.release.tagName
+                                        ),
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.SemiBold,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.weight(1f, fill = false)
+                                    )
+                                    if (state.release.isPrerelease) {
+                                        Surface(
+                                            shape = RoundedCornerShape(6.dp),
+                                            color = routeColors.proxy.copy(alpha = 0.16f)
+                                        ) {
+                                            Text(
+                                                text = stringResource(R.string.dev_badge),
+                                                style = MaterialTheme.typography.labelSmall.copy(
+                                                    fontFamily = JetBrainsMonoFamily,
+                                                    fontWeight = FontWeight.SemiBold
+                                                ),
+                                                color = routeColors.proxy,
+                                                modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                            )
+                                        }
+                                    }
+                                }
                                 Text(
                                     text = versionDiffText(state.currentVersion, state.release),
                                     style = MaterialTheme.typography.labelSmall.copy(
@@ -517,15 +539,37 @@ fun GitHubUpdateCard(
                         )
                         Spacer(modifier = Modifier.width(12.dp))
                         Column(modifier = Modifier.weight(1f)) {
-                            Text(
-                                text = stringResource(
-                                    R.string.update_available_title,
-                                    state.release.tagName
-                                ),
-                                style = MaterialTheme.typography.titleSmall,
-                                fontWeight = FontWeight.SemiBold,
-                                color = MaterialTheme.colorScheme.primary
-                            )
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                            ) {
+                                Text(
+                                    text = stringResource(
+                                        R.string.update_available_title,
+                                        state.release.tagName
+                                    ),
+                                    style = MaterialTheme.typography.titleSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                if (state.release.isPrerelease) {
+                                    Surface(
+                                        shape = RoundedCornerShape(6.dp),
+                                        color = routeColors.proxy.copy(alpha = 0.16f)
+                                    ) {
+                                        Text(
+                                            text = stringResource(R.string.dev_badge),
+                                            style = MaterialTheme.typography.labelSmall.copy(
+                                                fontFamily = JetBrainsMonoFamily,
+                                                fontWeight = FontWeight.SemiBold
+                                            ),
+                                            color = routeColors.proxy,
+                                            modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
+                                        )
+                                    }
+                                }
+                            }
                             Spacer(modifier = Modifier.height(2.dp))
                             Text(
                                 text = versionDiffText(state.currentVersion, state.release),

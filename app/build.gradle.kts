@@ -16,8 +16,8 @@ android {
     applicationId = "com.aistudio.applet.jmwbev"
     minSdk = 24
     targetSdk = 37
-    versionCode = 14
-    versionName = "1.4.5"
+    versionCode = (project.findProperty("appVersionCode") as? String)?.toIntOrNull() ?: 14
+    versionName = (project.findProperty("appVersionName") as? String)?.takeIf { it.isNotBlank() } ?: "1.4.5"
 
     testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
   }

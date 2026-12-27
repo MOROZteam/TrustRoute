@@ -33,14 +33,20 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
+import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
@@ -53,6 +59,7 @@ import com.example.ui.theme.LocalRouteColors
 import com.example.update.AppUpdateManager
 import com.example.update.AppUpdateState
 import com.example.update.GitHubReleaseInfo
+import com.example.update.UpdateChannel
 import java.io.File
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -63,17 +70,25 @@ fun AboutSheet(
     downloadTotalBytes: Long,
     autoCheckUpdates: Boolean,
     pendingPermissionHint: Boolean,
+    developerMode: Boolean = false,
+    updateChannel: UpdateChannel = UpdateChannel.STABLE,
     onAutoCheckUpdatesChange: (Boolean) -> Unit,
     onCheckUpdate: () -> Unit,
     onDownloadUpdate: (GitHubReleaseInfo) -> Unit,
     onCancelDownload: (GitHubReleaseInfo) -> Unit,
     onInstallApk: (File, GitHubReleaseInfo) -> Unit,
+    onEnableDeveloperMode: () -> Unit = {},
+    onNotify: (String) -> Unit = {},
     onDismiss: () -> Unit
 ) {
     val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
     val routeColors = LocalRouteColors.current
     val context = LocalContext.current
+    val resources = LocalResources.current
     val appVersion = remember(context) { AppUpdateManager.readAppVersion(context) }
+
+    var versionTapCount by remember { mutableIntStateOf(0) }
+    var lastTapMs by remember { mutableLongStateOf(0L) }
 
     val appDevUrl = stringResource(R.string.about_app_dev_url)
     val repoUrl = stringResource(R.string.about_repo_link_url)
@@ -150,8 +165,27 @@ fun AboutSheet(
                                 fontWeight = FontWeight.SemiBold
                             )
                             Surface(
+                                onClick = {
+                                    if (developerMode) {
+                                        onNotify(resources.getString(R.string.dev_mode_already_enabled))
+                                        return@Surface
+                                    }
+                                    val now = System.currentTimeMillis()
+                                    versionTapCount = if (now - lastTapMs > 3_000L) 1 else versionTapCount + 1
+                                    lastTapMs = now
+                                    val remaining = 5 - versionTapCount
+                                    if (remaining <= 0) {
+                                        versionTapCount = 0
+                                        onEnableDeveloperMode()
+                                    } else if (remaining <= 3) {
+                                        onNotify(resources.getString(R.string.dev_mode_taps_remaining, remaining))
+                                    }
+                                },
                                 shape = RoundedCornerShape(8.dp),
-                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f)
+                                color = MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
+                                modifier = Modifier
+                                    .minimumInteractiveComponentSize()
+                                    .testTag("about_version_badge")
                             ) {
                                 Text(
                                     text = stringResource(R.string.about_version, appVersion),
@@ -161,6 +195,23 @@ fun AboutSheet(
                                     color = MaterialTheme.colorScheme.primary,
                                     modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                                 )
+                            }
+                            if (updateChannel == UpdateChannel.DEV) {
+                                Surface(
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = routeColors.proxy.copy(alpha = 0.16f),
+                                    modifier = Modifier.testTag("about_dev_badge")
+                                ) {
+                                    Text(
+                                        text = stringResource(R.string.dev_badge),
+                                        style = MaterialTheme.typography.labelSmall.copy(
+                                            fontFamily = JetBrainsMonoFamily,
+                                            fontWeight = FontWeight.SemiBold
+                                        ),
+                                        color = routeColors.proxy,
+                                        modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                    )
+                                }
                             }
                         }
                         Spacer(modifier = Modifier.height(4.dp))

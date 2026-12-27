@@ -7,6 +7,21 @@ on:
   pull_request:
     branches: ["main", "master"]
   workflow_dispatch:
+    inputs:
+      release_channel:
+        description: "Optional GitHub Release channel (none, dev, stable)"
+        required: false
+        default: "none"
+        type: choice
+        options:
+          - none
+          - dev
+          - stable
+      base_version:
+        description: "Optional base version override (e.g. 1.4.6) for manual dev/stable releases"
+        required: false
+        default: ""
+        type: string
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -19,10 +34,96 @@ jobs:
     timeout-minutes: 30
     permissions:
       contents: read
+    outputs:
+      should_release: ${{ steps.release_meta.outputs.should_release }}
+      channel: ${{ steps.release_meta.outputs.channel }}
+      is_prerelease: ${{ steps.release_meta.outputs.is_prerelease }}
+      make_latest: ${{ steps.release_meta.outputs.make_latest }}
+      tag_name: ${{ steps.release_meta.outputs.tag_name }}
+      version_name: ${{ steps.release_meta.outputs.version_name }}
+      release_title: ${{ steps.release_meta.outputs.release_title }}
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+
+      - name: Resolve release channel and version
+        id: release_meta
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          INPUT_CHANNEL: ${{ github.event.inputs.release_channel }}
+          INPUT_BASE_VERSION: ${{ github.event.inputs.base_version }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          DEFAULT_VER="$(sed -nE 's/.*versionName = .* ?: "([^"]+)".*/\1/p' app/build.gradle.kts | head -n 1)"
+          if [ -z "$DEFAULT_VER" ]; then
+            DEFAULT_VER="$(sed -nE 's/.*versionName = "([^"]+)".*/\1/p' app/build.gradle.kts | head -n 1)"
+          fi
+          DEFAULT_VER="${DEFAULT_VER:-1.0.0}"
+
+          SHOULD_RELEASE="false"
+          CHANNEL="stable"
+          IS_PRERELEASE="false"
+          MAKE_LATEST="true"
+          TAG_NAME=""
+          VERSION_NAME="$DEFAULT_VER"
+
+          if [ "$REF_TYPE" = "tag" ] && [[ "$REF_NAME" == v* ]]; then
+            SHOULD_RELEASE="true"
+            TAG_NAME="$REF_NAME"
+            VERSION_NAME="${REF_NAME#v}"
+            LOWER_TAG="$(echo "$TAG_NAME" | tr '[:upper:]' '[:lower:]')"
+            if [[ "$LOWER_TAG" == *-dev* || "$LOWER_TAG" == *-alpha* || "$LOWER_TAG" == *-beta* || "$LOWER_TAG" == *-rc* ]]; then
+              CHANNEL="dev"
+              IS_PRERELEASE="true"
+              MAKE_LATEST="false"
+            fi
+          elif [ "$EVENT_NAME" = "workflow_dispatch" ] && [ -n "$INPUT_CHANNEL" ] && [ "$INPUT_CHANNEL" != "none" ]; then
+            SHOULD_RELEASE="true"
+            CHANNEL="$INPUT_CHANNEL"
+            CLEAN_BASE="$(echo "$INPUT_BASE_VERSION" | sed -E 's/^[vV]//; s/[[:space:]]+//g')"
+            if [ "$CHANNEL" = "dev" ]; then
+              if [ -z "$CLEAN_BASE" ]; then
+                MAJOR="$(echo "$DEFAULT_VER" | cut -d. -f1)"
+                MINOR="$(echo "$DEFAULT_VER" | cut -d. -f2)"
+                PATCH="$(echo "$DEFAULT_VER" | cut -d. -f3 | sed -E 's/[^0-9].*//')"
+                if [ -n "$MAJOR" ] && [ -n "$MINOR" ] && [ -n "$PATCH" ]; then
+                  CLEAN_BASE="${MAJOR}.${MINOR}.$((PATCH + 1))"
+                else
+                  CLEAN_BASE="$DEFAULT_VER"
+                fi
+              fi
+              VERSION_NAME="${CLEAN_BASE}-dev.${RUN_NUMBER}"
+              TAG_NAME="v${VERSION_NAME}"
+              IS_PRERELEASE="true"
+              MAKE_LATEST="false"
+            else
+              VERSION_NAME="${CLEAN_BASE:-$DEFAULT_VER}"
+              TAG_NAME="v${VERSION_NAME}"
+              IS_PRERELEASE="false"
+              MAKE_LATEST="true"
+            fi
+          fi
+
+          if [ "$IS_PRERELEASE" = "true" ]; then
+            RELEASE_TITLE="TrustRoute ${TAG_NAME} (Dev)"
+          else
+            RELEASE_TITLE="TrustRoute ${TAG_NAME}"
+          fi
+
+          {
+            echo "should_release=${SHOULD_RELEASE}"
+            echo "channel=${CHANNEL}"
+            echo "is_prerelease=${IS_PRERELEASE}"
+            echo "make_latest=${MAKE_LATEST}"
+            echo "tag_name=${TAG_NAME}"
+            echo "version_name=${VERSION_NAME}"
+            echo "release_title=${RELEASE_TITLE}"
+          } >> "$GITHUB_OUTPUT"
+
+          echo "Resolved: should_release=${SHOULD_RELEASE} channel=${CHANNEL} prerelease=${IS_PRERELEASE} tag=${TAG_NAME} version=${VERSION_NAME}"
 
       - name: Set up JDK 21
         uses: actions/setup-java@v5
@@ -117,7 +218,15 @@ jobs:
         run: ./gradlew :app:testDebugUnitTest --stacktrace
 
       - name: Build Debug APK
-        run: ./gradlew :app:assembleDebug --stacktrace
+        env:
+          SHOULD_RELEASE: ${{ steps.release_meta.outputs.should_release }}
+          VERSION_NAME: ${{ steps.release_meta.outputs.version_name }}
+        run: |
+          GRADLE_ARGS=(":app:assembleDebug" "--stacktrace")
+          if [ "$SHOULD_RELEASE" = "true" ] && [ -n "$VERSION_NAME" ]; then
+            GRADLE_ARGS+=("-PappVersionName=${VERSION_NAME}")
+          fi
+          ./gradlew "${GRADLE_ARGS[@]}"
 
       - name: Upload Debug APK artifact
         uses: actions/upload-artifact@v6
@@ -137,9 +246,9 @@ jobs:
           retention-days: 7
 
   release:
-    name: Build & Publish Release
+    name: Build & Publish Release (${{ needs.build.outputs.channel }})
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: needs.build.outputs.should_release == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
@@ -205,7 +314,13 @@ jobs:
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-        run: ./gradlew :app:assembleRelease :app:bundleRelease --stacktrace
+          VERSION_NAME: ${{ needs.build.outputs.version_name }}
+        run: |
+          GRADLE_ARGS=(":app:assembleRelease" ":app:bundleRelease" "--stacktrace")
+          if [ -n "$VERSION_NAME" ]; then
+            GRADLE_ARGS+=("-PappVersionName=${VERSION_NAME}")
+          fi
+          ./gradlew "${GRADLE_ARGS[@]}"
 
       - name: Remove temporary release keystore
         if: always() && steps.check_secrets.outputs.signed == 'true'
@@ -226,11 +341,18 @@ jobs:
           cp app/build/outputs/bundle/release/*.aab release-artifacts/
 
       - name: Generate release notes from commits
+        env:
+          CURRENT_TAG: ${{ needs.build.outputs.tag_name }}
+          IS_PRERELEASE: ${{ needs.build.outputs.is_prerelease }}
+          REPO: ${{ github.repository }}
         run: |
-          CURRENT_TAG="${GITHUB_REF_NAME}"
           PREV_TAG="$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null || true)"
 
           {
+            if [ "$IS_PRERELEASE" = "true" ]; then
+              echo "> **Dev pre-release** — intended for testing on the Dev update channel."
+              echo ""
+            fi
             echo "## What's Changed"
             echo ""
             if [ -n "$PREV_TAG" ]; then
@@ -247,7 +369,7 @@ jobs:
 
             if [ -n "$PREV_TAG" ]; then
               echo ""
-              echo "**Full Changelog**: https://github.com/${{ github.repository }}/compare/${PREV_TAG}...${CURRENT_TAG}"
+              echo "**Full Changelog**: https://github.com/${REPO}/compare/${PREV_TAG}...${CURRENT_TAG}"
             fi
           } > RELEASE_NOTES.md
 
@@ -256,5 +378,10 @@ jobs:
       - name: Publish GitHub Release
         uses: softprops/action-gh-release@v3
         with:
+          tag_name: ${{ needs.build.outputs.tag_name }}
+          target_commitish: ${{ github.sha }}
+          name: ${{ needs.build.outputs.release_title }}
           body_path: RELEASE_NOTES.md
+          prerelease: ${{ needs.build.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ needs.build.outputs.make_latest }}
           files: release-artifacts/*
