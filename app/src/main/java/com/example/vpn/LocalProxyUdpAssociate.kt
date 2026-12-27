@@ -24,6 +24,7 @@ import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Pure RFC 1928 SOCKS5 UDP request/response parser & builder (also used by unit tests).
@@ -116,6 +117,38 @@ internal object Socks5UdpCodec {
         out[portOffset] = ((bindPort ushr 8) and 0xFF).toByte()
         out[portOffset + 1] = (bindPort and 0xFF).toByte()
         return out
+    }
+
+    /**
+     * Converts 16-byte IPv4-mapped IPv6 addresses (::ffff:a.b.c.d) to 4-byte IPv4.
+     * Android dual-stack UDP sockets may return mapped addresses even for IPv4 traffic.
+     */
+    fun normalizeIpv4MappedBytes(bytes: ByteArray): ByteArray {
+        if (bytes.size == 16) {
+            var isMapped = true
+            for (i in 0..9) {
+                if (bytes[i].toInt() != 0) {
+                    isMapped = false
+                    break
+                }
+            }
+            if (isMapped && bytes[10] == 0xFF.toByte() && bytes[11] == 0xFF.toByte()) {
+                return bytes.copyOfRange(12, 16)
+            }
+        }
+        return bytes
+    }
+
+    fun addressesMatch(expected: InetAddress, actual: InetAddress): Boolean {
+        return normalizeIpv4MappedBytes(expected.address)
+            .contentEquals(normalizeIpv4MappedBytes(actual.address))
+    }
+
+    fun directFlowKey(sender: InetSocketAddress, dstHost: String, dstPort: Int): String {
+        val senderIp = sender.address?.let {
+            runCatching { InetAddress.getByAddress(normalizeIpv4MappedBytes(it.address)).hostAddress }.getOrNull()
+        } ?: sender.hostString.orEmpty()
+        return "$senderIp:${sender.port}|$dstHost:$dstPort"
     }
 }
 
@@ -303,6 +336,18 @@ internal class LocalProxyUdp2Relay(
     }
 }
 
+private const val MAX_DIRECT_UDP_SOCKETS = 96
+private const val UDP_SOCKET_BUFFER_BYTES = 256 * 1024
+private const val UDP_FLOW_LOG_THROTTLE_MS = 60_000L
+
+private class DirectUdpSession(
+    val socket: DatagramSocket,
+    val sender: InetSocketAddress,
+    initialTimeMs: Long
+) {
+    val lastActiveMs = AtomicLong(initialTimeMs)
+}
+
 /**
  * Handles a single RFC 1928 SOCKS5 UDP ASSOCIATE control connection & relay socket.
  */
@@ -321,8 +366,11 @@ internal fun handleSocks5UdpAssociate(
     val relaySocket = try {
         DatagramSocket(0, bindAddr).apply {
             soTimeout = 0
+            runCatching { receiveBufferSize = UDP_SOCKET_BUFFER_BYTES }
+            runCatching { sendBufferSize = UDP_SOCKET_BUFFER_BYTES }
         }
-    } catch (_: Exception) {
+    } catch (e: Exception) {
+        DevDiagnosticsLog.d("PROXY-UDP", "bind relay failed: ${e.message}")
         output.write(Socks5UdpCodec.buildReplyHeader(0x01, bindAddr, 0))
         output.flush()
         return
@@ -334,17 +382,32 @@ internal fun handleSocks5UdpAssociate(
     }.getOrNull()
 
     val closed = AtomicBoolean(false)
-    val directSockets = ConcurrentHashMap<String, DatagramSocket>()
+    val directSockets = ConcurrentHashMap<String, DirectUdpSession>()
     val virtualPorts = ConcurrentHashMap<String, Int>()
     val dnsCache = ConcurrentHashMap<String, Pair<ByteArray, Long>>()
+    val flowLogTimestamps = ConcurrentHashMap<String, Long>()
     val udp2Relay by lazy { udp2RelayProvider() }
+
+    fun shouldLogFlow(flowKey: String, nowMs: Long): Boolean {
+        val prev = flowLogTimestamps[flowKey]
+        if (prev != null && (nowMs - prev) < UDP_FLOW_LOG_THROTTLE_MS) return false
+        if (flowLogTimestamps.size > 256) {
+            flowLogTimestamps.entries.removeIf { (nowMs - it.value) >= UDP_FLOW_LOG_THROTTLE_MS }
+            if (flowLogTimestamps.size > 256) flowLogTimestamps.clear()
+        }
+        flowLogTimestamps[flowKey] = nowMs
+        return true
+    }
 
     fun sendBack(clientTarget: InetSocketAddress, srcIp: ByteArray, srcPort: Int, payload: ByteArray) {
         if (closed.get() || relaySocket.isClosed) return
-        val wrapped = Socks5UdpCodec.build(srcIp, srcPort, payload) ?: return
+        val normalizedSrcIp = Socks5UdpCodec.normalizeIpv4MappedBytes(srcIp)
+        val wrapped = Socks5UdpCodec.build(normalizedSrcIp, srcPort, payload) ?: return
         runCatching {
-            synchronized(relaySocket) {
-                relaySocket.send(DatagramPacket(wrapped, wrapped.size, clientTarget))
+            relaySocket.send(DatagramPacket(wrapped, wrapped.size, clientTarget))
+        }.onFailure { e ->
+            if (!closed.get() && !relaySocket.isClosed) {
+                DevDiagnosticsLog.d("PROXY-UDP", "sendBack fail to $clientTarget: ${e.message}")
             }
         }
     }
@@ -383,15 +446,24 @@ internal fun handleSocks5UdpAssociate(
                 packet.length = recvBuf.size
                 relaySocket.receive(packet)
                 val sender = packet.socketAddress as? InetSocketAddress ?: continue
-                if (expectedClientAddr != null && sender.address != expectedClientAddr) continue
+                val actualAddr = sender.address
+                if (expectedClientAddr != null && actualAddr != null &&
+                    !Socks5UdpCodec.addressesMatch(expectedClientAddr, actualAddr)
+                ) {
+                    continue
+                }
 
                 val parsed = Socks5UdpCodec.parse(packet.data, packet.length) ?: continue
+                val nowMs = System.currentTimeMillis()
                 val disableIpv6 = VpnRuntimeBus.disableIpv6
+                val flowKey = Socks5UdpCodec.directFlowKey(sender, parsed.dstHost, parsed.dstPort)
                 if (disableIpv6 && parsed.isIpv6) {
-                    VpnRuntimeBus.incBlockedFlow()
-                    if (VpnRuntimeBus.logSettings.enabled) {
-                        val label = if (LocaleHelper.isRussian()) "IPv6 отключён (SOCKS5 UDP)" else "IPv6 disabled (SOCKS5 UDP)"
-                        VpnRuntimeBus.addLog(parsed.dstHost, parsed.dstHost, parsed.dstPort, RouteProtocol.UDP, RouteAction.BLOCK, label)
+                    if (shouldLogFlow("blk6|$flowKey", nowMs)) {
+                        VpnRuntimeBus.incBlockedFlow()
+                        if (VpnRuntimeBus.logSettings.enabled) {
+                            val label = if (LocaleHelper.isRussian()) "IPv6 отключён (SOCKS5 UDP)" else "IPv6 disabled (SOCKS5 UDP)"
+                            VpnRuntimeBus.addLog(parsed.dstHost, parsed.dstHost, parsed.dstPort, RouteProtocol.UDP, RouteAction.BLOCK, label)
+                        }
                     }
                     continue
                 }
@@ -402,29 +474,51 @@ internal fun handleSocks5UdpAssociate(
                     protocol = RouteProtocol.UDP
                 )
                 if (match.action == RouteAction.BLOCK) {
-                    VpnRuntimeBus.incBlockedFlow()
-                    VpnRuntimeBus.addLog(parsed.dstHost, parsed.dstHost, parsed.dstPort, RouteProtocol.UDP, RouteAction.BLOCK, "${match.ruleName} (SOCKS5 UDP)")
+                    if (shouldLogFlow("blk|$flowKey", nowMs)) {
+                        VpnRuntimeBus.incBlockedFlow()
+                        VpnRuntimeBus.addLog(parsed.dstHost, parsed.dstHost, parsed.dstPort, RouteProtocol.UDP, RouteAction.BLOCK, "${match.ruleName} (SOCKS5 UDP)")
+                    }
                     continue
                 }
 
                 val isBenchmark = PacketParser.isBenchmarkIpv4Host(parsed.dstHost)
                 if (match.action == RouteAction.PROXY && isBenchmark) {
-                    VpnRuntimeBus.incBlockedFlow()
+                    if (shouldLogFlow("bm|$flowKey", nowMs)) {
+                        VpnRuntimeBus.incBlockedFlow()
+                    }
                     continue
                 }
 
                 if (match.action == RouteAction.DIRECT) {
                     val dstBytes = parsed.dstIpBytes ?: resolveHostForUdp(parsed.dstHost, disableIpv6) ?: continue
-                    val dstKey = "${parsed.dstHost}:${parsed.dstPort}"
-                    val ds = directSockets[dstKey] ?: run {
-                        if (directSockets.size >= 32) {
-                            directSockets.entries.firstOrNull()?.let { (k, s) ->
-                                directSockets.remove(k)
-                                runCatching { s.close() }
+                    val existing = directSockets[flowKey]
+                    val session = if (existing != null && !existing.socket.isClosed) {
+                        existing.lastActiveMs.set(nowMs)
+                        existing
+                    } else {
+                        if (directSockets.size >= MAX_DIRECT_UDP_SOCKETS) {
+                            val lru = directSockets.entries.minByOrNull { it.value.lastActiveMs.get() }
+                            if (lru != null && directSockets.remove(lru.key, lru.value)) {
+                                DevDiagnosticsLog.d("PROXY-UDP", "evict LRU direct flow=${lru.key}")
+                                runCatching { lru.value.socket.close() }
                             }
                         }
-                        val created = DatagramSocket().apply { soTimeout = 30_000 }
-                        directSockets[dstKey] = created
+                        val created = try {
+                            DatagramSocket().apply {
+                                soTimeout = 30_000
+                                runCatching { receiveBufferSize = UDP_SOCKET_BUFFER_BYTES }
+                                runCatching { sendBufferSize = UDP_SOCKET_BUFFER_BYTES }
+                            }
+                        } catch (e: Exception) {
+                            DevDiagnosticsLog.d("PROXY-UDP", "create direct socket fail $flowKey: ${e.message}")
+                            continue
+                        }
+                        val newSession = DirectUdpSession(created, sender, nowMs)
+                        directSockets[flowKey] = newSession
+                        VpnRuntimeBus.incDirectFlow()
+                        if (VpnRuntimeBus.logSettings.enabled) {
+                            VpnRuntimeBus.addLog(parsed.dstHost, parsed.dstHost, parsed.dstPort, RouteProtocol.UDP, RouteAction.DIRECT, "${match.ruleName} (SOCKS5 UDP)")
+                        }
                         scope.launch(dispatcher) {
                             val rBuf = ByteArray(65_535)
                             val rPkt = DatagramPacket(rBuf, rBuf.size)
@@ -432,26 +526,31 @@ internal fun handleSocks5UdpAssociate(
                                 while (!closed.get() && isRunning() && !created.isClosed) {
                                     rPkt.length = rBuf.size
                                     created.receive(rPkt)
+                                    newSession.lastActiveMs.set(System.currentTimeMillis())
                                     val srcIp = rPkt.address?.address ?: dstBytes
                                     val data = rPkt.data.copyOf(rPkt.length)
                                     sendBack(sender, srcIp, rPkt.port, data)
                                     VpnRuntimeBus.recordDirectTraffic(rxDelta = data.size.toLong())
                                 }
-                            } catch (_: Exception) {
-                                // Timeout or closed
+                            } catch (e: Exception) {
+                                if (!closed.get() && e !is java.net.SocketTimeoutException) {
+                                    DevDiagnosticsLog.d("PROXY-UDP", "direct rx exit $flowKey: ${e.javaClass.simpleName}: ${e.message}")
+                                }
                             } finally {
-                                directSockets.remove(dstKey, created)
+                                directSockets.remove(flowKey, newSession)
                                 runCatching { created.close() }
                             }
                         }
-                        created
+                        newSession
                     }
                     runCatching {
-                        val target = InetAddress.getByAddress(dstBytes)
-                        ds.send(DatagramPacket(parsed.payload, parsed.payload.size, target, parsed.dstPort))
+                        val target = InetAddress.getByAddress(Socks5UdpCodec.normalizeIpv4MappedBytes(dstBytes))
+                        session.socket.send(DatagramPacket(parsed.payload, parsed.payload.size, target, parsed.dstPort))
                         VpnRuntimeBus.recordDirectTraffic(txDelta = parsed.payload.size.toLong())
-                        VpnRuntimeBus.incDirectFlow()
-                        VpnRuntimeBus.addLog(parsed.dstHost, parsed.dstHost, parsed.dstPort, RouteProtocol.UDP, RouteAction.DIRECT, "${match.ruleName} (SOCKS5 UDP)")
+                    }.onFailure { e ->
+                        DevDiagnosticsLog.d("PROXY-UDP", "direct tx fail $flowKey: ${e.message}")
+                        directSockets.remove(flowKey, session)
+                        runCatching { session.socket.close() }
                     }
                 } else {
                     // PROXY UDP: for plain DNS (UDP:53), prefer reliable TCP:53 over pooled TrustTunnel
@@ -524,20 +623,24 @@ internal fun handleSocks5UdpAssociate(
                         }
                     } else {
                         val dstBytes = parsed.dstIpBytes ?: resolveHostForUdp(parsed.dstHost, disableIpv6) ?: continue
-                        val flowKey = "${sender.port}|${parsed.dstHost}:${parsed.dstPort}"
+                        val isNewFlow = !virtualPorts.containsKey(flowKey)
                         val vPort = virtualPorts.computeIfAbsent(flowKey) { udp2Relay.allocateVirtualPort() }
                         udp2Relay.send(vPort, dstBytes, parsed.dstPort, parsed.payload) { srcIp, srcPort, data ->
                             sendBack(sender, srcIp, srcPort, data)
                         }
-                        VpnRuntimeBus.incProxiedFlow()
-                        if (VpnRuntimeBus.logSettings.enabled) {
-                            VpnRuntimeBus.addLog(parsed.dstHost, parsed.dstHost, parsed.dstPort, RouteProtocol.UDP, RouteAction.PROXY, "${match.ruleName} (SOCKS5 _udp2)")
+                        if (isNewFlow || shouldLogFlow("udp2|$flowKey", nowMs)) {
+                            VpnRuntimeBus.incProxiedFlow()
+                            if (VpnRuntimeBus.logSettings.enabled) {
+                                VpnRuntimeBus.addLog(parsed.dstHost, parsed.dstHost, parsed.dstPort, RouteProtocol.UDP, RouteAction.PROXY, "${match.ruleName} (SOCKS5 _udp2)")
+                            }
                         }
                     }
                 }
             }
-        } catch (_: Exception) {
-            // Relay socket closed
+        } catch (e: Exception) {
+            if (!closed.get()) {
+                DevDiagnosticsLog.d("PROXY-UDP", "relay loop exit: ${e.javaClass.simpleName}: ${e.message}")
+            }
         }
     }
 
@@ -555,8 +658,9 @@ internal fun handleSocks5UdpAssociate(
         closed.set(true)
         relayJob.cancel()
         runCatching { relaySocket.close() }
-        directSockets.values.forEach { runCatching { it.close() } }
+        directSockets.values.forEach { runCatching { it.socket.close() } }
         directSockets.clear()
+        flowLogTimestamps.clear()
         if (virtualPorts.isNotEmpty()) {
             virtualPorts.values.forEach { udp2Relay.releaseVirtualPort(it) }
             virtualPorts.clear()

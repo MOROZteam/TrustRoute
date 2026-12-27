@@ -43,6 +43,7 @@ object Http2ConnectionPool {
     )
 
     private val connections = ConcurrentHashMap<PoolKey, MutableList<Http2MultiplexedConnection>>()
+    private val connectLocks = ConcurrentHashMap<PoolKey, Any>()
     private val nonH2Cache = ConcurrentHashMap<PoolKey, Long>()
     private val singleStreamOnlyCache = ConcurrentHashMap<PoolKey, Long>()
     private val poolLock = Any()
@@ -111,38 +112,70 @@ object Http2ConnectionPool {
             }
         }
 
-        // Slow path: establish one new TLS + h2 connection and register it in the pool
-        DevDiagnosticsLog.d("H2-POOL", "new socket scope=$scopeKey host=${key.host}:${key.port} sni=${key.sni} auth=$authority")
-        val sslSocket = socketOpener()
-        val alpn = TlsAlpnCompat.getApplicationProtocol(sslSocket)
-        DevDiagnosticsLog.d("H2-POOL", "tls ready host=${key.host}:${key.port} alpn=$alpn proto=${sslSocket.session?.protocol}")
-        if (alpn != "h2") {
-            nonH2Cache[key] = System.currentTimeMillis() + NON_H2_CACHE_TTL_MS
-            return SocketTunnelStream(sslSocket).also {
-                // Let caller finish HTTP/1.1 CONNECT handshake on the already-open socket
+        // Slow path: serialize new TLS + h2 socket creation per PoolKey to prevent thundering herd
+        // after GOAWAY or cold start; followers immediately multiplex onto the newly registered socket.
+        val connectLock = connectLocks.computeIfAbsent(key) { Any() }
+        val newConn: Http2MultiplexedConnection = synchronized(connectLock) {
+            val retryNow = System.currentTimeMillis()
+            nonH2Cache[key]?.let { expires ->
+                if (retryNow < expires) return null
+                nonH2Cache.remove(key)
+            }
+            singleStreamOnlyCache[key]?.let { expires ->
+                if (retryNow < expires) return null
+                singleStreamOnlyCache.remove(key)
+            }
+
+            val raced = pickHealthyConnection(key)
+            if (raced != null) {
+                DevDiagnosticsLog.d("H2-POOL", "reuse-after-wait scope=$scopeKey auth=$authority active=${raced.activeStreamCount}")
+                try {
+                    val stream = raced.openStream(authority, authHeader, paddingHeader, readTimeoutMs, isReused = true)
+                    if (stream != null) return stream
+                } catch (e: StreamRejectedOnReusedConnectionException) {
+                    if (e.isRefusedMultiplex) {
+                        singleStreamOnlyCache[key] = System.currentTimeMillis() + SINGLE_STREAM_CACHE_TTL_MS
+                    }
+                    throw e.cause ?: IOException(e.message)
+                } catch (e: ConnectionUnavailableException) {
+                    if (e.shouldCloseConnection) {
+                        removeConnection(key, raced)
+                        runCatching { raced.close("reused stream unavailable: ${e.cause?.message ?: e.message}") }
+                    }
+                }
+            }
+
+            DevDiagnosticsLog.d("H2-POOL", "new socket scope=$scopeKey host=${key.host}:${key.port} sni=${key.sni} auth=$authority")
+            val sslSocket = socketOpener()
+            val alpn = TlsAlpnCompat.getApplicationProtocol(sslSocket)
+            DevDiagnosticsLog.d("H2-POOL", "tls ready host=${key.host}:${key.port} alpn=$alpn proto=${sslSocket.session?.protocol}")
+            if (alpn != "h2") {
+                nonH2Cache[key] = System.currentTimeMillis() + NON_H2_CACHE_TTL_MS
                 throw NonH2NegotiatedException(sslSocket)
             }
+
+            val created = try {
+                Http2MultiplexedConnection(
+                    socket = sslSocket,
+                    onBecameIdle = { scheduleIdleClose(key, it) },
+                    onClosed = { removeConnection(key, it) }
+                ).also { it.start() }
+            } catch (e: Exception) {
+                runCatching { sslSocket.close() }
+                throw e
+            }
+
+            addConnection(key, created)
+            created
         }
 
-        val conn = try {
-            Http2MultiplexedConnection(
-                socket = sslSocket,
-                onBecameIdle = { scheduleIdleClose(key, it) },
-                onClosed = { removeConnection(key, it) }
-            ).also { it.start() }
-        } catch (e: Exception) {
-            runCatching { sslSocket.close() }
-            throw e
-        }
-
-        addConnection(key, conn)
         return try {
-            conn.openStream(authority, authHeader, paddingHeader, readTimeoutMs)
+            newConn.openStream(authority, authHeader, paddingHeader, readTimeoutMs)
                 ?: throw IOException("HTTP/2 connection closed before stream opened")
         } catch (e: Exception) {
             if (e is ConnectionUnavailableException) {
-                removeConnection(key, conn)
-                conn.close("new stream open failed: ${e.cause?.message ?: e.message}")
+                removeConnection(key, newConn)
+                newConn.close("new stream open failed: ${e.cause?.message ?: e.message}")
                 throw e.cause ?: IOException("HTTP/2 stream open failed")
             }
             if (e is StreamRejectedOnReusedConnectionException) {
@@ -163,6 +196,7 @@ object Http2ConnectionPool {
                     it.remove()
                 }
             }
+            connectLocks.keys.removeIf { it.scopeKey == scopeKey }
             nonH2Cache.keys.removeIf { it.scopeKey == scopeKey }
             singleStreamOnlyCache.keys.removeIf { it.scopeKey == scopeKey }
         }
@@ -194,7 +228,9 @@ object Http2ConnectionPool {
             val list = connections.getOrPut(key) { ArrayList(2) }
             list.removeAll { !it.isAlive }
             if (list.size >= MAX_CONNECTIONS_PER_KEY) {
-                overflow = list.firstOrNull { it.activeStreamCount == 0 }
+                // Only evict connections that have already been idle so a brand-new connection
+                // is never closed before its creator opens stream #1.
+                overflow = list.firstOrNull { it.activeStreamCount == 0 && it.isIdleFor(500L) }
                 if (overflow != null) list.remove(overflow)
             }
             list.add(conn)
@@ -333,39 +369,45 @@ internal class Http2MultiplexedConnection(
         if (!isAlive) return null
         cancelIdleClose()
 
-        val sId = nextStreamId.getAndAdd(2)
-        if (sId <= 0 || sId >= MAX_STREAM_ID) {
-            draining.set(true)
-            throw Http2ConnectionPool.ConnectionUnavailableException()
+        val hpack = ByteArrayOutputStream(160)
+        encodeHpackHeader(hpack, ":method", "CONNECT")
+        encodeHpackHeader(hpack, ":authority", authority)
+        encodeHpackHeader(hpack, "user-agent", userAgent)
+        if (!proxyAuthHeader.isNullOrBlank()) {
+            encodeHpackHeader(hpack, "proxy-authorization", proxyAuthHeader)
         }
+        if (!paddingHeader.isNullOrBlank()) {
+            encodeHpackHeader(hpack, "x-padding", paddingHeader)
+        }
+        val headerBlock = hpack.toByteArray()
 
-        val stream = MultiplexedStream(sId, peerInitialWindowSize, readTimeoutMs)
-        streams[sId] = stream
-
+        // RFC 9113 §5.1.1: client stream IDs MUST be transmitted in strictly increasing order.
+        // Allocate sId, register the stream, and write HEADERS atomically under writeLock.
+        val sId: Int
+        val stream: MultiplexedStream
         try {
-            val hpack = ByteArrayOutputStream(160)
-            encodeHpackHeader(hpack, ":method", "CONNECT")
-            encodeHpackHeader(hpack, ":authority", authority)
-            encodeHpackHeader(hpack, "user-agent", userAgent)
-            if (!proxyAuthHeader.isNullOrBlank()) {
-                encodeHpackHeader(hpack, "proxy-authorization", proxyAuthHeader)
-            }
-            if (!paddingHeader.isNullOrBlank()) {
-                encodeHpackHeader(hpack, "x-padding", paddingHeader)
-            }
-            val headerBlock = hpack.toByteArray()
             synchronized(writeLock) {
-                if (!isAlive) {
-                    streams.remove(sId)
+                if (!isAlive) return null
+                if (streams.size >= maxConcurrentStreams) return null
+                val allocated = nextStreamId.getAndAdd(2)
+                if (allocated <= 0 || allocated >= MAX_STREAM_ID) {
+                    draining.set(true)
                     throw Http2ConnectionPool.ConnectionUnavailableException()
                 }
-                sendFrameLocked(TYPE_HEADERS, FLAG_END_HEADERS, sId, headerBlock, 0, headerBlock.size)
-                rawOut.flush()
+                sId = allocated
+                stream = MultiplexedStream(sId, peerInitialWindowSize, readTimeoutMs)
+                streams[sId] = stream
+                try {
+                    sendFrameLocked(TYPE_HEADERS, FLAG_END_HEADERS, sId, headerBlock, 0, headerBlock.size)
+                    rawOut.flush()
+                } catch (e: IOException) {
+                    streams.remove(sId)
+                    throw e
+                }
             }
         } catch (e: Http2ConnectionPool.ConnectionUnavailableException) {
             throw e
         } catch (e: IOException) {
-            removeStream(sId)
             close()
             throw Http2ConnectionPool.ConnectionUnavailableException(e)
         }

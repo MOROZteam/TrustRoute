@@ -1506,4 +1506,257 @@ class TrustTunnelProtocolTest {
         assertFalse(export.contains("super_secret_password"))
         assertFalse(export.contains("CERTDATA_SHOULD_NOT_EXPORT"))
     }
+
+    @Test(timeout = 10_000)
+    fun http2MultiplexerSendsStrictlyIncreasingStreamIdsUnderConcurrency() {
+        val server = java.net.ServerSocket(0)
+        val outOfOrderError = java.util.concurrent.atomic.AtomicReference<String?>(null)
+        val seenIds = java.util.Collections.synchronizedList(ArrayList<Int>())
+
+        val serverThread = Thread {
+            server.accept().use { sock ->
+                val ins = DataInputStream(sock.getInputStream())
+                val outs = sock.getOutputStream()
+                val outLock = Any()
+
+                fun writeFrame(type: Int, flags: Int, sid: Int, payload: ByteArray) {
+                    val hdr = byteArrayOf(
+                        ((payload.size ushr 16) and 0xFF).toByte(),
+                        ((payload.size ushr 8) and 0xFF).toByte(),
+                        (payload.size and 0xFF).toByte(),
+                        type.toByte(),
+                        flags.toByte(),
+                        ((sid ushr 24) and 0x7F).toByte(),
+                        ((sid ushr 16) and 0xFF).toByte(),
+                        ((sid ushr 8) and 0xFF).toByte(),
+                        (sid and 0xFF).toByte()
+                    )
+                    synchronized(outLock) {
+                        outs.write(hdr)
+                        if (payload.isNotEmpty()) outs.write(payload)
+                        outs.flush()
+                    }
+                }
+
+                ins.readFully(ByteArray(24)) // preface
+                writeFrame(0x4, 0x0, 0, ByteArray(0))
+
+                var lastClientSid = 0
+                val hdr = ByteArray(9)
+                while (true) {
+                    try {
+                        ins.readFully(hdr)
+                    } catch (_: Exception) {
+                        break
+                    }
+                    val len = ((hdr[0].toInt() and 0xFF) shl 16) or ((hdr[1].toInt() and 0xFF) shl 8) or (hdr[2].toInt() and 0xFF)
+                    val type = hdr[3].toInt() and 0xFF
+                    val flags = hdr[4].toInt() and 0xFF
+                    val sid = ((hdr[5].toInt() and 0x7F) shl 24) or ((hdr[6].toInt() and 0xFF) shl 16) or ((hdr[7].toInt() and 0xFF) shl 8) or (hdr[8].toInt() and 0xFF)
+                    if (len > 0) ins.readFully(ByteArray(len))
+
+                    when (type) {
+                        0x4 -> if ((flags and 0x1) == 0) writeFrame(0x4, 0x1, 0, ByteArray(0))
+                        0x1 -> {
+                            seenIds.add(sid)
+                            if (sid <= lastClientSid) {
+                                outOfOrderError.compareAndSet(null, "Received sId=$sid after lastClientSid=$lastClientSid")
+                                val goaway = ByteArray(8).apply {
+                                    this[0] = ((lastClientSid ushr 24) and 0x7F).toByte()
+                                    this[1] = ((lastClientSid ushr 16) and 0xFF).toByte()
+                                    this[2] = ((lastClientSid ushr 8) and 0xFF).toByte()
+                                    this[3] = (lastClientSid and 0xFF).toByte()
+                                    this[7] = 1 // PROTOCOL_ERROR
+                                }
+                                writeFrame(0x7, 0x0, 0, goaway)
+                                break
+                            }
+                            lastClientSid = sid
+                            writeFrame(0x1, 0x4, sid, byteArrayOf(0x88.toByte())) // :status 200
+                        }
+                    }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val clientSock = java.net.Socket("127.0.0.1", server.localPort)
+        val conn = com.example.vpn.Http2MultiplexedConnection(clientSock)
+        try {
+            conn.start()
+            val threadCount = 16
+            val startGate = java.util.concurrent.CountDownLatch(1)
+            val doneGate = java.util.concurrent.CountDownLatch(threadCount)
+            val failures = java.util.Collections.synchronizedList(ArrayList<Throwable>())
+            val openedStreams = java.util.Collections.synchronizedList(ArrayList<com.example.vpn.TunnelStream>())
+
+            repeat(threadCount) { idx ->
+                Thread {
+                    try {
+                        startGate.await()
+                        val st = conn.openStream("h$idx.example:443", null, null, 5_000, isReused = true)
+                        assertNotNull(st)
+                        openedStreams.add(st!!)
+                    } catch (t: Throwable) {
+                        failures.add(t)
+                    } finally {
+                        doneGate.countDown()
+                    }
+                }.start()
+            }
+            startGate.countDown()
+            assertTrue("Timed out waiting for concurrent openStream calls", doneGate.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            assertEquals("Expected no out-of-order stream ID GOAWAY", null, outOfOrderError.get())
+            assertTrue("Expected no failures, got: $failures", failures.isEmpty())
+            assertEquals(threadCount, seenIds.size)
+            for (i in 1 until seenIds.size) {
+                assertTrue("Stream IDs not strictly increasing: $seenIds", seenIds[i] > seenIds[i - 1])
+            }
+            openedStreams.forEach { it.close() }
+        } finally {
+            conn.close()
+            server.close()
+            serverThread.join(1_000)
+        }
+    }
+
+    @Test
+    fun socks5UdpNormalizesIpv4MappedAddressesAndKeysDirectFlowsBySenderPort() {
+        val mapped = byteArrayOf(
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0xFF.toByte(), 0xFF.toByte(),
+            127, 0, 0, 1
+        )
+        assertArrayEquals(
+            byteArrayOf(127, 0, 0, 1),
+            com.example.vpn.Socks5UdpCodec.normalizeIpv4MappedBytes(mapped)
+        )
+        val ipv4Addr = java.net.InetAddress.getByAddress(byteArrayOf(127, 0, 0, 1))
+        val mappedAddr = java.net.InetAddress.getByAddress(mapped)
+        assertTrue(com.example.vpn.Socks5UdpCodec.addressesMatch(ipv4Addr, mappedAddr))
+        assertFalse(
+            com.example.vpn.Socks5UdpCodec.addressesMatch(
+                ipv4Addr,
+                java.net.InetAddress.getByAddress(byteArrayOf(127, 0, 0, 2))
+            )
+        )
+
+        val senderA = java.net.InetSocketAddress(ipv4Addr, 40001)
+        val senderB = java.net.InetSocketAddress(ipv4Addr, 40002)
+        val keyA = com.example.vpn.Socks5UdpCodec.directFlowKey(senderA, "185.73.193.69", 443)
+        val keyB = com.example.vpn.Socks5UdpCodec.directFlowKey(senderB, "185.73.193.69", 443)
+        assertTrue("Distinct client ephemeral ports targeting the same destination must not collide", keyA != keyB)
+    }
+
+    @Test(timeout = 10_000)
+    fun socks5UdpDirectAssociateRoutesRepliesToDistinctClientPorts() {
+        // Save and restore global bus state touched by handleSocks5UdpAssociate
+        val prevEngine = com.example.vpn.VpnRuntimeBus.activeEngine
+        val prevDisableIpv6 = com.example.vpn.VpnRuntimeBus.disableIpv6
+        val loopback = java.net.InetAddress.getLoopbackAddress()
+        val echoServer = java.net.DatagramSocket(0, loopback)
+        val running = java.util.concurrent.atomic.AtomicBoolean(true)
+        val controlServer = java.net.ServerSocket(0, 4, loopback)
+        val scope = kotlinx.coroutines.CoroutineScope(
+            kotlinx.coroutines.SupervisorJob() + kotlinx.coroutines.Dispatchers.IO
+        )
+
+        val echoThread = Thread {
+            val buf = ByteArray(1024)
+            val pkt = java.net.DatagramPacket(buf, buf.size)
+            while (running.get() && !echoServer.isClosed) {
+                try {
+                    pkt.length = buf.size
+                    echoServer.receive(pkt)
+                    echoServer.send(java.net.DatagramPacket(pkt.data.copyOf(pkt.length), pkt.length, pkt.socketAddress))
+                } catch (_: Exception) {
+                    break
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val handlerThread = Thread {
+            try {
+                controlServer.accept().use { accepted ->
+                    com.example.vpn.handleSocks5UdpAssociate(
+                        client = accepted,
+                        output = accepted.getOutputStream(),
+                        requestedClientHost = "127.0.0.1",
+                        profile = com.example.vpn.TrustTunnelProfile(
+                            name = "Test",
+                            hostname = "vpn.example.com",
+                            address = "127.0.0.1",
+                            port = 443
+                        ),
+                        scope = scope,
+                        dispatcher = kotlinx.coroutines.Dispatchers.IO,
+                        isRunning = { running.get() },
+                        udp2RelayProvider = { throw AssertionError("DIRECT UDP must not initialize _udp2 relay") }
+                    )
+                }
+            } catch (_: Exception) {
+                // Closed at end of test
+            }
+        }.apply { isDaemon = true; start() }
+
+        try {
+            com.example.vpn.VpnRuntimeBus.disableIpv6 = true
+            com.example.vpn.VpnRuntimeBus.activeEngine = com.example.engine.RoutingEngine(
+                rules = listOf(
+                    com.example.engine.RoutingRule(
+                        id = 1L,
+                        name = "Direct Loopback",
+                        matchers = listOf("127.0.0.1/32"),
+                        action = com.example.engine.RouteAction.DIRECT,
+                        protocol = com.example.engine.RouteProtocol.UDP
+                    )
+                ),
+                geoIpDb = null,
+                geoSiteDb = null
+            )
+
+            java.net.Socket(loopback, controlServer.localPort).use { ctrl ->
+                val ins = DataInputStream(ctrl.getInputStream())
+                val reply = ByteArray(10)
+                ins.readFully(reply)
+                assertEquals(5, reply[0].toInt() and 0xFF)
+                assertEquals(0, reply[1].toInt() and 0xFF)
+                val relayPort = ((reply[8].toInt() and 0xFF) shl 8) or (reply[9].toInt() and 0xFF)
+                val relayAddr = java.net.InetSocketAddress(loopback, relayPort)
+
+                val client1 = java.net.DatagramSocket(0, loopback).apply { soTimeout = 2_000 }
+                val client2 = java.net.DatagramSocket(0, loopback).apply { soTimeout = 2_000 }
+                try {
+                    val dstBytes = byteArrayOf(127, 0, 0, 1)
+                    val msg1 = "quic-flow-one".toByteArray()
+                    val msg2 = "quic-flow-two".toByteArray()
+                    val d1 = com.example.vpn.Socks5UdpCodec.build(dstBytes, echoServer.localPort, msg1)!!
+                    val d2 = com.example.vpn.Socks5UdpCodec.build(dstBytes, echoServer.localPort, msg2)!!
+
+                    client1.send(java.net.DatagramPacket(d1, d1.size, relayAddr))
+                    client2.send(java.net.DatagramPacket(d2, d2.size, relayAddr))
+
+                    val r1 = java.net.DatagramPacket(ByteArray(1024), 1024)
+                    val r2 = java.net.DatagramPacket(ByteArray(1024), 1024)
+                    client1.receive(r1)
+                    client2.receive(r2)
+
+                    val p1 = com.example.vpn.Socks5UdpCodec.parse(r1.data, r1.length)!!
+                    val p2 = com.example.vpn.Socks5UdpCodec.parse(r2.data, r2.length)!!
+                    assertArrayEquals(msg1, p1.payload)
+                    assertArrayEquals(msg2, p2.payload)
+                } finally {
+                    client1.close()
+                    client2.close()
+                }
+            }
+        } finally {
+            running.set(false)
+            com.example.vpn.VpnRuntimeBus.activeEngine = prevEngine
+            com.example.vpn.VpnRuntimeBus.disableIpv6 = prevDisableIpv6
+            echoServer.close()
+            controlServer.close()
+            kotlinx.coroutines.runBlocking { scope.coroutineContext[kotlinx.coroutines.Job]?.let { it.cancel() } }
+            echoThread.join(1_000)
+            handlerThread.join(1_000)
+        }
+    }
 }

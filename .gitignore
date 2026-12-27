@@ -17,3 +17,6 @@ local.properties
 .env
 debug.keystore
 .android-preview/
+*.log
+TrustRoute-logs-*.txt
+public/assets/aistudio/TrustRoute-logs-*.txt
