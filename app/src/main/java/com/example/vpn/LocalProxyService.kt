@@ -19,6 +19,7 @@ import com.example.AppLanguage
 import com.example.LocaleHelper
 import com.example.MainActivity
 import com.example.R
+import com.example.engine.IpParser
 import com.example.engine.RouteAction
 import com.example.engine.RouteProtocol
 import kotlinx.coroutines.CancellationException
@@ -39,6 +40,7 @@ import java.net.InetAddress
 import java.net.InetSocketAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.net.SocketTimeoutException
 import java.nio.charset.StandardCharsets
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
@@ -92,6 +94,22 @@ class LocalProxyService : Service() {
 
     @Volatile
     private var activeProfile: TrustTunnelProfile? = null
+
+    @Volatile
+    private var udp2Relay: LocalProxyUdp2Relay? = null
+    private val udp2RelayLock = Any()
+
+    private fun getOrCreateUdp2Relay(profile: TrustTunnelProfile): LocalProxyUdp2Relay {
+        udp2Relay?.let { return it }
+        return synchronized(udp2RelayLock) {
+            udp2Relay ?: LocalProxyUdp2Relay(
+                scope = scope,
+                dispatcher = relayDispatcher,
+                isRunning = { running.get() },
+                profile = profile
+            ).also { udp2Relay = it }
+        }
+    }
 
     private fun getLocalizedContext(): Context {
         val lang = LocaleHelper.currentLanguage
@@ -369,6 +387,10 @@ class LocalProxyService : Service() {
         httpServer = null
         activeClients.forEach { runCatching { it.close() } }
         activeClients.clear()
+        synchronized(udp2RelayLock) {
+            udp2Relay?.close()
+            udp2Relay = null
+        }
         Http2ConnectionPool.closeScope("proxy")
         activeCount.set(0)
         VpnRuntimeBus.setActiveTcpFlows(0)
@@ -477,37 +499,177 @@ class LocalProxyService : Service() {
         val targetHost = TrustTunnelProtocolClient.normalizeConnectHost(rawTargetHost)
         val dstPort = input.readUnsignedShort()
 
-        if (cmd != 0x01) { // Only TCP CONNECT supported cleanly here
+        if (cmd == 0x03) { // RFC 1928 UDP ASSOCIATE (AdGuard DNS-over-UDP, DoQ:853, QUIC:443, WebRTC)
+            handleSocks5UdpAssociate(
+                client = client,
+                output = output,
+                requestedClientHost = targetHost,
+                profile = profile,
+                scope = scope,
+                dispatcher = relayDispatcher,
+                isRunning = { running.get() },
+                udp2RelayProvider = { getOrCreateUdp2Relay(profile) }
+            )
+            return
+        }
+
+        if (cmd != 0x01) { // Only TCP CONNECT and UDP ASSOCIATE supported
             sendSocks5Reply(output, 0x07)
             return
         }
 
-        val match = VpnRuntimeBus.activeEngine.evaluateFast(
-            rawInput = targetHost,
-            port = dstPort,
-            protocol = RouteProtocol.TCP
+        connectAndRelayTcp(
+            client = client,
+            profile = profile,
+            initialTargetHost = targetHost,
+            dstPort = dstPort,
+            protocolTag = "SOCKS5",
+            sendSuccess = { sendSocks5Reply(output, 0x00) },
+            sendBlocked = { sendSocks5Reply(output, 0x02) },
+            sendUnreachable = { sendSocks5Reply(output, 0x04) },
+            sendFailure = { sendSocks5Reply(output, 0x05) }
         )
-        val ruleLabel = match.ruleName
+    }
 
-        if (match.action == RouteAction.BLOCK) {
-            VpnRuntimeBus.incBlockedFlow()
-            VpnRuntimeBus.addLog(targetHost, targetHost, dstPort, RouteProtocol.TCP, RouteAction.BLOCK, "$ruleLabel (SOCKS5)")
-            sendSocks5Reply(output, 0x02) // Not allowed by ruleset
-            return
+    private data class SniffedClientHead(
+        val bufferedBytes: ByteArray,
+        val sniHost: String?,
+        val httpHost: String?,
+        val hasEch: Boolean
+    )
+
+    private fun shouldSniffIpTarget(host: String, port: Int): Boolean {
+        if (!VpnRuntimeBus.vpnDnsSettings.sniffingEnabled) return false
+        if (IpParser.parseIpBytes(host) == null) return false
+        // Skip well-known server-speaks-first plaintext protocols
+        return port != 22 && port != 25 && port != 110 && port != 143 && port != 587 && port != 465
+    }
+
+    private fun peekInitialClientHost(client: Socket, maxBytes: Int = 4_096, timeoutMs: Int = 150): SniffedClientHead {
+        val prevTimeout = runCatching { client.soTimeout }.getOrDefault(HANDSHAKE_TIMEOUT_MS)
+        val out = ByteArrayOutputStream(512)
+        var sniHost: String? = null
+        var httpHost: String? = null
+        var hasEch = false
+        try {
+            client.soTimeout = timeoutMs
+            val input = client.getInputStream()
+            val chunk = ByteArray(1_024)
+            while (out.size() < maxBytes) {
+                val n = input.read(chunk)
+                if (n <= 0) break
+                out.write(chunk, 0, n)
+                val data = out.toByteArray()
+                val first = data[0].toInt() and 0xFF
+                if (first == 0x16) {
+                    val info = PacketParser.extractTlsClientHelloInfo(data)
+                    sniHost = info.sni
+                    hasEch = info.hasEch
+                    if (sniHost != null) break
+                    // Stop waiting once the full TLS handshake record has arrived
+                    if (data.size >= 5) {
+                        val recLen = ((data[3].toInt() and 0xFF) shl 8) or (data[4].toInt() and 0xFF)
+                        if (data.size >= 5 + recLen) break
+                    }
+                } else if (first in 'A'.code..'Z'.code) {
+                    httpHost = PacketParser.extractHttpHostHeader(data)
+                    if (httpHost != null) break
+                    if (data.size >= 4) {
+                        var hasEnd = false
+                        for (i in 0..data.size - 4) {
+                            if (data[i] == '\r'.code.toByte() && data[i + 1] == '\n'.code.toByte() &&
+                                data[i + 2] == '\r'.code.toByte() && data[i + 3] == '\n'.code.toByte()
+                            ) {
+                                hasEnd = true
+                                break
+                            }
+                        }
+                        if (hasEnd) break
+                    }
+                } else {
+                    // Binary / non-TLS / non-HTTP protocol: return immediately without waiting
+                    break
+                }
+            }
+        } catch (_: SocketTimeoutException) {
+            // Client waited for server or sent nothing within peek window
+        } catch (_: Exception) {
+            // Closed
+        } finally {
+            runCatching { client.soTimeout = prevTimeout }
         }
+        return SniffedClientHead(
+            bufferedBytes = out.toByteArray(),
+            sniHost = sniHost,
+            httpHost = httpHost,
+            hasEch = hasEch
+        )
+    }
 
+    private fun connectAndRelayTcp(
+        client: Socket,
+        profile: TrustTunnelProfile,
+        initialTargetHost: String,
+        dstPort: Int,
+        protocolTag: String,
+        sendSuccess: () -> Unit,
+        sendBlocked: () -> Unit,
+        sendUnreachable: () -> Unit,
+        sendFailure: () -> Unit
+    ) {
         val disableIpv6 = VpnRuntimeBus.disableIpv6
-        val isIpv6Target = TrustTunnelProtocolClient.isIpv6Literal(targetHost)
+        val isIpv6Target = TrustTunnelProtocolClient.isIpv6Literal(initialTargetHost)
         if (disableIpv6 && isIpv6Target) {
             VpnRuntimeBus.incBlockedFlow()
             if (VpnRuntimeBus.logSettings.enabled) {
-                val label = if (LocaleHelper.isRussian()) "IPv6 отключён (SOCKS5)" else "IPv6 disabled (SOCKS5)"
-                VpnRuntimeBus.addLog(targetHost, targetHost, dstPort, RouteProtocol.TCP, RouteAction.BLOCK, label)
+                val label = if (LocaleHelper.isRussian()) "IPv6 отключён ($protocolTag)" else "IPv6 disabled ($protocolTag)"
+                VpnRuntimeBus.addLog(initialTargetHost, initialTargetHost, dstPort, RouteProtocol.TCP, RouteAction.BLOCK, label)
             }
-            sendSocks5Reply(output, 0x04)
+            sendUnreachable()
             return
         }
-        if (match.action == RouteAction.PROXY && PacketParser.isBenchmarkIpv4Host(targetHost)) {
+
+        val doSniff = shouldSniffIpTarget(initialTargetHost, dstPort)
+        val dnsSettings = VpnRuntimeBus.vpnDnsSettings
+        val isBenchmarkIp = PacketParser.isBenchmarkIpv4Host(initialTargetHost)
+        var effectiveHost = initialTargetHost
+        var sniffedHost: String? = null
+        var hasEch = false
+        var bufferedBytes = EMPTY_BYTES
+        var successSent = false
+
+        if (doSniff) {
+            // Acknowledge local SOCKS5/HTTP CONNECT so the client emits its TLS ClientHello or HTTP request
+            sendSuccess()
+            successSent = true
+            val head = peekInitialClientHost(client)
+            bufferedBytes = head.bufferedBytes
+            sniffedHost = head.sniHost ?: head.httpHost
+            hasEch = head.hasEch
+            if (sniffedHost != null) {
+                effectiveHost = sniffedHost
+            }
+        }
+
+        val match = VpnRuntimeBus.activeEngine.evaluateFast(
+            rawInput = effectiveHost,
+            port = dstPort,
+            protocol = RouteProtocol.TCP
+        )
+        val ruleLabel = when {
+            hasEch && sniffedHost != null -> "${match.ruleName} ($protocolTag ECH)"
+            sniffedHost != null -> "${match.ruleName} ($protocolTag SNI)"
+            else -> "${match.ruleName} ($protocolTag)"
+        }
+
+        if (match.action == RouteAction.BLOCK) {
+            VpnRuntimeBus.incBlockedFlow()
+            VpnRuntimeBus.addLog(effectiveHost, initialTargetHost, dstPort, RouteProtocol.TCP, RouteAction.BLOCK, ruleLabel, sniffedHost != null)
+            if (!successSent) sendBlocked()
+            return
+        }
+
+        if (match.action == RouteAction.PROXY && isBenchmarkIp && sniffedHost == null) {
             VpnRuntimeBus.incBlockedFlow()
             if (VpnRuntimeBus.logSettings.enabled) {
                 val label = if (LocaleHelper.isRussian()) {
@@ -515,16 +677,40 @@ class LocalProxyService : Service() {
                 } else {
                     "Reserved IP (RFC 2544)"
                 }
-                VpnRuntimeBus.addLog(targetHost, targetHost, dstPort, RouteProtocol.TCP, RouteAction.BLOCK, label)
+                VpnRuntimeBus.addLog(initialTargetHost, initialTargetHost, dstPort, RouteProtocol.TCP, RouteAction.BLOCK, label)
             }
-            sendSocks5Reply(output, 0x04)
+            if (!successSent) sendUnreachable()
             return
         }
+
+        // Prefer sniffed domain for TrustTunnel CONNECT when resolveViaServer is on or when IP is Fake-IP (198.18.0.0/15)
+        val primaryProxyHost = when {
+            hasEch && !isBenchmarkIp -> initialTargetHost
+            (dnsSettings.resolveViaServer || isBenchmarkIp) && sniffedHost != null -> sniffedHost
+            else -> initialTargetHost
+        }
+        val secondaryProxyHost = when {
+            isBenchmarkIp -> primaryProxyHost
+            primaryProxyHost == initialTargetHost -> effectiveHost
+            else -> initialTargetHost
+        }
+
         val upstream = try {
             if (match.action == RouteAction.DIRECT) {
-                TrustTunnelProtocolClient.openDirectTcp(targetHost, dstPort, ipv4Only = disableIpv6)
+                val directTarget = if (isBenchmarkIp && sniffedHost != null) sniffedHost else initialTargetHost
+                TrustTunnelProtocolClient.openDirectTcp(directTarget, dstPort, ipv4Only = disableIpv6)
             } else {
-                TrustTunnelProtocolClient.openTcpTunnel(profile, targetHost, dstPort, ipv4Only = disableIpv6)
+                try {
+                    TrustTunnelProtocolClient.openTcpTunnel(profile, primaryProxyHost, dstPort, ipv4Only = disableIpv6)
+                } catch (firstErr: Exception) {
+                    val canRetryAlt = secondaryProxyHost != primaryProxyHost &&
+                        TrustTunnelProtocolClient.isRetryableConnectError(firstErr)
+                    if (canRetryAlt) {
+                        TrustTunnelProtocolClient.openTcpTunnel(profile, secondaryProxyHost, dstPort, ipv4Only = disableIpv6)
+                    } else {
+                        throw firstErr
+                    }
+                }
             }
         } catch (e: Exception) {
             val isIpv6Rst = isIpv6Target && TrustTunnelProtocolClient.isRstStreamError(e)
@@ -536,15 +722,18 @@ class LocalProxyService : Service() {
                     TrustTunnelProtocolClient.friendlyTlsError(e).take(90)
                 }
                 VpnRuntimeBus.addLog(
-                    targetHost,
-                    targetHost,
+                    effectiveHost,
+                    initialTargetHost,
                     dstPort,
                     RouteProtocol.TCP,
                     RouteAction.BLOCK,
-                    "ERR: $errText"
+                    "ERR: $errText",
+                    sniffedHost != null
                 )
             }
-            sendSocks5Reply(output, if (isIpv6Rst) 0x04 else 0x05)
+            if (!successSent) {
+                if (isIpv6Rst) sendUnreachable() else sendFailure()
+            }
             return
         }
 
@@ -554,8 +743,17 @@ class LocalProxyService : Service() {
             } else {
                 VpnRuntimeBus.incProxiedFlow()
             }
-            VpnRuntimeBus.addLog(targetHost, targetHost, dstPort, RouteProtocol.TCP, match.action, "$ruleLabel (SOCKS5)")
-            sendSocks5Reply(output, 0x00)
+            VpnRuntimeBus.addLog(effectiveHost, initialTargetHost, dstPort, RouteProtocol.TCP, match.action, ruleLabel, sniffedHost != null)
+            if (!successSent) sendSuccess()
+            if (bufferedBytes.isNotEmpty()) {
+                tunnel.outputStream.write(bufferedBytes)
+                tunnel.outputStream.flush()
+                if (match.action != RouteAction.DIRECT) {
+                    VpnRuntimeBus.recordProxyTraffic(txDelta = bufferedBytes.size.toLong())
+                } else {
+                    VpnRuntimeBus.recordDirectTraffic(txDelta = bufferedBytes.size.toLong())
+                }
+            }
             relayStreams(client, tunnel, isProxy = match.action != RouteAction.DIRECT)
         }
     }
@@ -607,16 +805,55 @@ class LocalProxyService : Service() {
         }
 
         val targetHost = TrustTunnelProtocolClient.normalizeConnectHost(rawTargetHost)
+        if (isConnect) {
+            connectAndRelayTcp(
+                client = client,
+                profile = profile,
+                initialTargetHost = targetHost,
+                dstPort = dstPort,
+                protocolTag = "HTTP",
+                sendSuccess = {
+                    output.write(HTTP_200_ESTABLISHED)
+                    output.flush()
+                },
+                sendBlocked = {
+                    output.write(HTTP_403_FORBIDDEN)
+                    output.flush()
+                },
+                sendUnreachable = {
+                    output.write(HTTP_502_BAD_GATEWAY)
+                    output.flush()
+                },
+                sendFailure = {
+                    output.write(HTTP_502_BAD_GATEWAY)
+                    output.flush()
+                }
+            )
+            return
+        }
+
+        // Plain HTTP: if URI uses an IP literal (e.g. AdGuard pre-resolved DNS), prefer Host header for routing
+        val headerHost = if (VpnRuntimeBus.vpnDnsSettings.sniffingEnabled && IpParser.parseIpBytes(targetHost) != null) {
+            lines.firstOrNull { it.startsWith("Host:", ignoreCase = true) }
+                ?.substringAfter(':')
+                ?.trim()
+                ?.let { parseHostPort(it, dstPort)?.first }
+                ?.let { TrustTunnelProtocolClient.normalizeConnectHost(it) }
+                ?.takeIf { it.isNotBlank() && IpParser.parseIpBytes(it) == null }
+        } else null
+        val effectiveHost = headerHost ?: targetHost
+        val isBenchmarkIp = PacketParser.isBenchmarkIpv4Host(targetHost)
+
         val match = VpnRuntimeBus.activeEngine.evaluateFast(
-            rawInput = targetHost,
+            rawInput = effectiveHost,
             port = dstPort,
             protocol = RouteProtocol.TCP
         )
-        val ruleLabel = match.ruleName
+        val ruleLabel = if (headerHost != null) "${match.ruleName} (HTTP Host)" else "${match.ruleName} (HTTP)"
 
         if (match.action == RouteAction.BLOCK) {
             VpnRuntimeBus.incBlockedFlow()
-            VpnRuntimeBus.addLog(targetHost, targetHost, dstPort, RouteProtocol.TCP, RouteAction.BLOCK, "$ruleLabel (HTTP)")
+            VpnRuntimeBus.addLog(effectiveHost, targetHost, dstPort, RouteProtocol.TCP, RouteAction.BLOCK, ruleLabel, headerHost != null)
             output.write(HTTP_403_FORBIDDEN)
             output.flush()
             return
@@ -634,7 +871,7 @@ class LocalProxyService : Service() {
             output.flush()
             return
         }
-        if (match.action == RouteAction.PROXY && PacketParser.isBenchmarkIpv4Host(targetHost)) {
+        if (match.action == RouteAction.PROXY && isBenchmarkIp && headerHost == null) {
             VpnRuntimeBus.incBlockedFlow()
             if (VpnRuntimeBus.logSettings.enabled) {
                 val label = if (LocaleHelper.isRussian()) {
@@ -648,11 +885,16 @@ class LocalProxyService : Service() {
             output.flush()
             return
         }
+        val connectHost = when {
+            match.action == RouteAction.DIRECT -> if (isBenchmarkIp && headerHost != null) headerHost else targetHost
+            (VpnRuntimeBus.vpnDnsSettings.resolveViaServer || isBenchmarkIp) && headerHost != null -> headerHost
+            else -> targetHost
+        }
         val upstream = try {
             if (match.action == RouteAction.DIRECT) {
-                TrustTunnelProtocolClient.openDirectTcp(targetHost, dstPort, ipv4Only = disableIpv6)
+                TrustTunnelProtocolClient.openDirectTcp(connectHost, dstPort, ipv4Only = disableIpv6)
             } else {
-                TrustTunnelProtocolClient.openTcpTunnel(profile, targetHost, dstPort, ipv4Only = disableIpv6)
+                TrustTunnelProtocolClient.openTcpTunnel(profile, connectHost, dstPort, ipv4Only = disableIpv6)
             }
         } catch (e: Exception) {
             val isIpv6Rst = isIpv6Target && TrustTunnelProtocolClient.isRstStreamError(e)
@@ -664,12 +906,13 @@ class LocalProxyService : Service() {
                     TrustTunnelProtocolClient.friendlyTlsError(e).take(90)
                 }
                 VpnRuntimeBus.addLog(
-                    targetHost,
+                    effectiveHost,
                     targetHost,
                     dstPort,
                     RouteProtocol.TCP,
                     RouteAction.BLOCK,
-                    "ERR: $errText"
+                    "ERR: $errText",
+                    headerHost != null
                 )
             }
             output.write(HTTP_502_BAD_GATEWAY)
@@ -683,7 +926,7 @@ class LocalProxyService : Service() {
             } else {
                 VpnRuntimeBus.incProxiedFlow()
             }
-            VpnRuntimeBus.addLog(targetHost, targetHost, dstPort, RouteProtocol.TCP, match.action, "$ruleLabel (HTTP)")
+            VpnRuntimeBus.addLog(effectiveHost, targetHost, dstPort, RouteProtocol.TCP, match.action, ruleLabel, headerHost != null)
 
             if (isConnect) {
                 output.write(HTTP_200_ESTABLISHED)
@@ -879,6 +1122,7 @@ class LocalProxyService : Service() {
         private const val IDLE_COALESCE_MS = 1_000L
         private const val HANDSHAKE_TIMEOUT_MS = 10_000
         private const val MAX_ACTIVE_CLIENTS = 192
+        private val EMPTY_BYTES = ByteArray(0)
         private val HTTP_200_ESTABLISHED = "HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(StandardCharsets.ISO_8859_1)
         private val HTTP_403_FORBIDDEN = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(StandardCharsets.ISO_8859_1)
         private val HTTP_502_BAD_GATEWAY = "HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(StandardCharsets.ISO_8859_1)

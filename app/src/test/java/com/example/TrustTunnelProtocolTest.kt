@@ -1182,4 +1182,57 @@ class TrustTunnelProtocolTest {
         assertEquals(com.example.vpn.VpnDnsMode.OFF, updated.dnsMode)
         assertEquals(3, com.example.vpn.VpnDnsMode.OFF.ordinal)
     }
+
+    @Test
+    fun socks5UdpCodecHandlesIpv4DomainIpv6AndRejectsFragmented() {
+        val dnsPayload = byteArrayOf(0x12, 0x34, 0x01, 0x00, 0x00, 0x01, 0x00, 0x00)
+        val ipv4Bytes = byteArrayOf(1, 1, 1, 1)
+        val builtV4 = com.example.vpn.Socks5UdpCodec.build(ipv4Bytes, 53, dnsPayload)!!
+        val parsedV4 = com.example.vpn.Socks5UdpCodec.parse(builtV4, builtV4.size)!!
+        assertEquals("1.1.1.1", parsedV4.dstHost)
+        assertArrayEquals(ipv4Bytes, parsedV4.dstIpBytes)
+        assertEquals(53, parsedV4.dstPort)
+        assertFalse(parsedV4.isIpv6)
+        assertArrayEquals(dnsPayload, parsedV4.payload)
+
+        // Fragmented datagram (FRAG != 0) must be rejected per RFC 1928
+        val frag = builtV4.clone().apply { this[2] = 0x01 }
+        assertEquals(null, com.example.vpn.Socks5UdpCodec.parse(frag, frag.size))
+
+        // Domain ATYP=0x03
+        val domainBytes = "dns.adguard-dns.com".toByteArray()
+        val domainPkt = ByteArray(4 + 1 + domainBytes.size + 2 + dnsPayload.size).apply {
+            this[3] = 0x03
+            this[4] = domainBytes.size.toByte()
+            System.arraycopy(domainBytes, 0, this, 5, domainBytes.size)
+            val portOff = 5 + domainBytes.size
+            this[portOff] = 0x03
+            this[portOff + 1] = 0x55 // 853 (DoQ)
+            System.arraycopy(dnsPayload, 0, this, portOff + 2, dnsPayload.size)
+        }
+        val parsedDomain = com.example.vpn.Socks5UdpCodec.parse(domainPkt, domainPkt.size)!!
+        assertEquals("dns.adguard-dns.com", parsedDomain.dstHost)
+        assertEquals(null, parsedDomain.dstIpBytes)
+        assertEquals(853, parsedDomain.dstPort)
+        assertFalse(parsedDomain.isIpv6)
+        assertArrayEquals(dnsPayload, parsedDomain.payload)
+
+        // IPv6 ATYP=0x04
+        val v6Bytes = java.net.InetAddress.getByName("2606:4700:4700::1111").address
+        val builtV6 = com.example.vpn.Socks5UdpCodec.build(v6Bytes, 443, dnsPayload)!!
+        val parsedV6 = com.example.vpn.Socks5UdpCodec.parse(builtV6, builtV6.size)!!
+        assertEquals("2606:4700:4700::1111", parsedV6.dstHost)
+        assertEquals(443, parsedV6.dstPort)
+        assertTrue(parsedV6.isIpv6)
+        assertArrayEquals(dnsPayload, parsedV6.payload)
+
+        // Reply header encodes bind IP and port big-endian
+        val reply = com.example.vpn.Socks5UdpCodec.buildReplyHeader(0x00, java.net.InetAddress.getByName("127.0.0.1"), 41234)
+        assertEquals(10, reply.size)
+        assertEquals(5, reply[0].toInt())
+        assertEquals(0, reply[1].toInt())
+        assertEquals(1, reply[3].toInt())
+        assertEquals(127, reply[4].toInt() and 0xFF)
+        assertEquals(41234, ((reply[8].toInt() and 0xFF) shl 8) or (reply[9].toInt() and 0xFF))
+    }
 }
