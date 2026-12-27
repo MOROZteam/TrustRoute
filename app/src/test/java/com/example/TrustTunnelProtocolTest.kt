@@ -1019,7 +1019,7 @@ class TrustTunnelProtocolTest {
         assertEquals("", defaults.customDnsServer)
         assertTrue(defaults.sniffingEnabled)
         assertTrue(defaults.resolveViaServer)
-        assertEquals(3, com.example.vpn.VpnDnsMode.entries.size)
+        assertEquals(4, com.example.vpn.VpnDnsMode.entries.size)
         assertTrue(com.example.vpn.VpnDnsSettings.isValidIpLiteral("1.1.1.1"))
         assertTrue(com.example.vpn.VpnDnsSettings.isValidIpLiteral("77.88.88.8"))
         assertTrue(com.example.vpn.VpnDnsSettings.isValidIpLiteral("2606:4700:4700::1111"))
@@ -1167,5 +1167,19 @@ class TrustTunnelProtocolTest {
             threw = true
         }
         assertTrue("Invalid length (mod 4 == 1) must throw", threw)
+    }
+
+    @Test
+    fun vpnDnsModeOffIsSelectableAndDoesNotChangeDefault() {
+        val defaults = com.example.vpn.VpnDnsSettings()
+        assertEquals(com.example.vpn.VpnDnsMode.AUTO, defaults.dnsMode)
+
+        val offMode = com.example.vpn.VpnDnsMode.entries.firstOrNull { it.name == "OFF" }
+        assertNotNull(offMode)
+        assertEquals(com.example.vpn.VpnDnsMode.OFF, offMode)
+
+        val updated = defaults.copy(dnsMode = com.example.vpn.VpnDnsMode.OFF, customDnsServer = "9.9.9.9")
+        assertEquals(com.example.vpn.VpnDnsMode.OFF, updated.dnsMode)
+        assertEquals(3, com.example.vpn.VpnDnsMode.OFF.ordinal)
     }
 }

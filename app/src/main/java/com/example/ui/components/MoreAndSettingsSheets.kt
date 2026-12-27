@@ -598,17 +598,25 @@ fun GeneralSettingsSheet(
                     label = { Text(stringResource(R.string.settings_dns_mode_direct)) },
                     modifier = Modifier.testTag("settings_dns_mode_direct_chip")
                 )
+                FilterChip(
+                    selected = vpnDnsSettings.dnsMode == VpnDnsMode.OFF,
+                    onClick = { onVpnDnsSettingsChange(vpnDnsSettings.copy(dnsMode = VpnDnsMode.OFF)) },
+                    label = { Text(stringResource(R.string.settings_dns_mode_off)) },
+                    modifier = Modifier.testTag("settings_dns_mode_off_chip")
+                )
             }
             Text(
                 text = when (vpnDnsSettings.dnsMode) {
                     VpnDnsMode.AUTO -> stringResource(R.string.settings_dns_mode_auto_hint)
                     VpnDnsMode.TUNNEL_ONLY -> stringResource(R.string.settings_dns_mode_tunnel_hint)
                     VpnDnsMode.DIRECT_FIRST -> stringResource(R.string.settings_dns_mode_direct_hint)
+                    VpnDnsMode.OFF -> stringResource(R.string.settings_dns_mode_off_hint)
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant
             )
 
+            val dnsOverrideEnabled = vpnDnsSettings.dnsMode != VpnDnsMode.OFF
             Spacer(modifier = Modifier.height(10.dp))
             Text(
                 text = stringResource(R.string.settings_dns_server_label),
@@ -623,6 +631,7 @@ fun GeneralSettingsSheet(
             ) {
                 FilterChip(
                     selected = vpnDnsSettings.customDnsServer.isBlank(),
+                    enabled = dnsOverrideEnabled,
                     onClick = {
                         customDnsText = ""
                         onVpnDnsSettingsChange(vpnDnsSettings.copy(customDnsServer = ""))
@@ -633,6 +642,7 @@ fun GeneralSettingsSheet(
                 VpnDnsSettings.PRESET_SERVERS.forEach { preset ->
                     FilterChip(
                         selected = vpnDnsSettings.customDnsServer == preset,
+                        enabled = dnsOverrideEnabled,
                         onClick = {
                             customDnsText = preset
                             onVpnDnsSettingsChange(vpnDnsSettings.copy(customDnsServer = preset))
@@ -652,13 +662,14 @@ fun GeneralSettingsSheet(
                         onVpnDnsSettingsChange(vpnDnsSettings.copy(customDnsServer = trimmed))
                     }
                 },
+                enabled = dnsOverrideEnabled,
                 singleLine = true,
-                isError = customDnsError,
+                isError = dnsOverrideEnabled && customDnsError,
                 label = { Text(stringResource(R.string.settings_dns_custom_label)) },
                 placeholder = { Text(stringResource(R.string.settings_dns_custom_placeholder)) },
                 supportingText = {
                     Text(
-                        text = if (customDnsError) {
+                        text = if (dnsOverrideEnabled && customDnsError) {
                             stringResource(R.string.settings_dns_custom_error)
                         } else {
                             stringResource(R.string.settings_dns_reconnect_hint)

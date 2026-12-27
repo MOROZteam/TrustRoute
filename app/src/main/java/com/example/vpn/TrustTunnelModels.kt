@@ -87,7 +87,8 @@ data class LogSettings(
 enum class VpnDnsMode {
     AUTO,
     TUNNEL_ONLY,
-    DIRECT_FIRST
+    DIRECT_FIRST,
+    OFF
 }
 
 data class VpnDnsSettings(

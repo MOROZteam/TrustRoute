@@ -142,7 +142,8 @@ class TrustTunnelVpnService : VpnService() {
     private data class FinClosedState(val serverSeqAfterFin: Long, val expiresAtMs: Long)
 
     private fun effectiveVpnDns(profile: TrustTunnelProfile): String {
-        val custom = VpnRuntimeBus.vpnDnsSettings.customDnsServer.trim()
+        val dnsSettings = VpnRuntimeBus.vpnDnsSettings
+        val custom = if (dnsSettings.dnsMode == VpnDnsMode.OFF) "" else dnsSettings.customDnsServer.trim()
         val raw = if (custom.isNotEmpty() && VpnDnsSettings.isValidIpLiteral(custom)) {
             custom
         } else {
@@ -319,7 +320,8 @@ class TrustTunnelVpnService : VpnService() {
 
         try {
             val dnsSettings = VpnRuntimeBus.vpnDnsSettings
-            val hasValidCustomDns = VpnDnsSettings.isValidIpLiteral(dnsSettings.customDnsServer)
+            val hasValidCustomDns = dnsSettings.dnsMode != VpnDnsMode.OFF &&
+                VpnDnsSettings.isValidIpLiteral(dnsSettings.customDnsServer)
             val dnsServer = effectiveVpnDns(profile)
             lastDnsConfigKey = "${dnsSettings.dnsMode.name}|${dnsSettings.customDnsServer.trim()}"
             val builder = Builder()
@@ -835,12 +837,13 @@ class TrustTunnelVpnService : VpnService() {
         }
 
         val profile = activeProfile
+        val isDnsResolverOff = dnsSettings.dnsMode == VpnDnsMode.OFF
         val effectiveDnsIp = if (profile != null) effectiveVpnDns(profile) else dstIpStr
-        val customDnsIpv4 = resolveCustomDnsIpv4Bytes(dnsSettings.customDnsServer)
+        val customDnsIpv4 = if (isDnsResolverOff) null else resolveCustomDnsIpv4Bytes(dnsSettings.customDnsServer)
         val tryDirectFirst = when (dnsSettings.dnsMode) {
             VpnDnsMode.TUNNEL_ONLY -> profile == null
             VpnDnsMode.DIRECT_FIRST -> true
-            VpnDnsMode.AUTO -> action == RouteAction.DIRECT || profile == null
+            VpnDnsMode.AUTO, VpnDnsMode.OFF -> action == RouteAction.DIRECT || profile == null
         }
         scope.launch(relayDispatcher) {
             var responseBytes: ByteArray? = null
@@ -878,6 +881,7 @@ class TrustTunnelVpnService : VpnService() {
                 if (tryDirectFirst) {
                     val useLocalDirectFallback = action == RouteAction.DIRECT &&
                         dnsSettings.dnsMode != VpnDnsMode.TUNNEL_ONLY &&
+                        !isDnsResolverOff &&
                         customDnsIpv4 == null
                     if (useLocalDirectFallback) {
                         val cachedWorking = lastWorkingDirectDnsIp
@@ -953,7 +957,7 @@ class TrustTunnelVpnService : VpnService() {
                 }
                 dnsCache[cacheKey] = DnsCacheEntry(resp, cachedAtMs + ttlSec * 1_000L)
             }
-            if (qtype == 1 && domain.isNotBlank()) {
+            if (!isDnsResolverOff && qtype == 1 && domain.isNotBlank()) {
                 val answerIps = PacketParser.extractDnsAnswerIpv4s(resp)
                 if (answerIps.isNotEmpty()) {
                     if (dnsIpToDomain.size > MAX_DNS_CACHE_ENTRIES) {
@@ -1462,7 +1466,7 @@ class TrustTunnelVpnService : VpnService() {
             val sniffedHost = sniHost ?: httpHost
 
             // Reverse-DNS fallback is used only when sniffing yielded no host (shared CDNs rely on SNI/Host first)
-            val mappedDomain = if (sniffedHost == null && dnsSettings.resolveViaServer) {
+            val mappedDomain = if (sniffedHost == null && dnsSettings.dnsMode != VpnDnsMode.OFF && dnsSettings.resolveViaServer) {
                 val entry = dnsIpToDomain[dstIpStr]
                 if (entry != null && entry.expiresAtMs > System.currentTimeMillis()) {
                     entry.domain

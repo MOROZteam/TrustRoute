@@ -409,9 +409,11 @@
     <string name="settings_dns_mode_auto">Auto</string>
     <string name="settings_dns_mode_tunnel">Via tunnel</string>
     <string name="settings_dns_mode_direct">Direct</string>
+    <string name="settings_dns_mode_off">Off</string>
     <string name="settings_dns_mode_auto_hint">DIRECT rules use UDP:53; PROXY rules resolve over the tunnel</string>
     <string name="settings_dns_mode_tunnel_hint">All DNS queries go over TCP:53 through TrustTunnel (no ISP leaks)</string>
     <string name="settings_dns_mode_direct_hint">Tries direct UDP:53 first, falls back to the tunnel on timeout</string>
+    <string name="settings_dns_mode_off_hint">Disables custom DNS, rDNS cache, and system DNS fallback (pre-v1.4.0 behavior). Local Proxy uses no built-in DNS resolver and relies on your external client (e.g. AdGuard).</string>
     <string name="settings_dns_server_label">VPN DNS server</string>
     <string name="settings_dns_preset_profile">Profile</string>
     <string name="settings_dns_custom_label">Custom DNS IP</string>

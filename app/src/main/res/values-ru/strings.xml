@@ -409,9 +409,11 @@
     <string name="settings_dns_mode_auto">Авто</string>
     <string name="settings_dns_mode_tunnel">Через туннель</string>
     <string name="settings_dns_mode_direct">Напрямую</string>
+    <string name="settings_dns_mode_off">Отключён</string>
     <string name="settings_dns_mode_auto_hint">Правила DIRECT используют UDP:53, правила PROXY — через туннель</string>
     <string name="settings_dns_mode_tunnel_hint">Все DNS-запросы идут по TCP:53 через TrustTunnel (без утечек)</string>
     <string name="settings_dns_mode_direct_hint">Сначала прямой UDP:53, при таймауте — резерв через туннель</string>
+    <string name="settings_dns_mode_off_hint">Отключает свой DNS, rDNS-кэш и системный резерв (как до v1.4.0). В режиме локального прокси встроенный DNS-резолвер не используется — адреса берутся от внешнего клиента (например, AdGuard).</string>
     <string name="settings_dns_server_label">DNS-сервер для VPN</string>
     <string name="settings_dns_preset_profile">Профиль</string>
     <string name="settings_dns_custom_label">Свой IP DNS-сервера</string>
