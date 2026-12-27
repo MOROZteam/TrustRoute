@@ -1115,5 +1115,57 @@ class TrustTunnelProtocolTest {
             serverThread.join(1_000)
         }
     }
-}
 
+    @Test
+    fun filterSystemIpv4DnsExcludesInvalidAndTunAddresses() {
+        val addrs = listOf(
+            java.net.InetAddress.getByName("2001:4860:4860::8888"),
+            java.net.InetAddress.getByName("0.0.0.0"),
+            java.net.InetAddress.getByName("127.0.0.1"),
+            java.net.InetAddress.getByName("10.233.233.1"),
+            java.net.InetAddress.getByName("10.233.233.2"),
+            java.net.InetAddress.getByName("192.168.1.1"),
+            java.net.InetAddress.getByName("192.168.1.1"),
+            java.net.InetAddress.getByName("77.88.8.8"),
+            java.net.InetAddress.getByName("1.1.1.1")
+        )
+        val filtered = com.example.vpn.TrustTunnelVpnService.filterSystemIpv4Dns(addrs)
+        assertEquals(2, filtered.size)
+        assertArrayEquals(byteArrayOf(192.toByte(), 168.toByte(), 1, 1), filtered[0])
+        assertArrayEquals(byteArrayOf(77, 88, 8, 8), filtered[1])
+    }
+
+    @Test
+    fun base64CompatMatchesStandardAndHandlesEdgeCases() {
+        val samples = listOf(
+            ByteArray(0),
+            byteArrayOf(0),
+            "f".toByteArray(),
+            "fo".toByteArray(),
+            "foo".toByteArray(),
+            "foob".toByteArray(),
+            "fooba".toByteArray(),
+            "foobar".toByteArray(),
+            byteArrayOf(0xFB.toByte(), 0xEF.toByte(), 0xFF.toByte(), 0x00, 0x7F, 0x80.toByte())
+        )
+        for (raw in samples) {
+            val std = com.example.vpn.Base64Compat.encode(raw)
+            val expectedStd = java.util.Base64.getEncoder().encodeToString(raw)
+            assertEquals(expectedStd, std)
+            assertArrayEquals(raw, com.example.vpn.Base64Compat.decode(std))
+
+            val urlNoPad = com.example.vpn.Base64Compat.encodeUrlNoPadding(raw)
+            val expectedUrl = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(raw)
+            assertEquals(expectedUrl, urlNoPad)
+            assertArrayEquals(raw, com.example.vpn.Base64Compat.decode(urlNoPad))
+        }
+        assertArrayEquals("foobar".toByteArray(), com.example.vpn.Base64Compat.decode("Zm9v\n YmFy\r\n"))
+        var threw = false
+        try {
+            com.example.vpn.Base64Compat.decode("abcde")
+        } catch (_: IllegalArgumentException) {
+            threw = true
+        }
+        assertTrue("Invalid length (mod 4 == 1) must throw", threw)
+    }
+}

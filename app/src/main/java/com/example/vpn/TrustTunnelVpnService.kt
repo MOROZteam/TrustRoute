@@ -44,6 +44,7 @@ import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.net.DatagramPacket
 import java.net.DatagramSocket
+import java.net.Inet4Address
 import java.net.InetAddress
 import java.util.TreeMap
 import java.util.concurrent.ConcurrentHashMap
@@ -98,6 +99,8 @@ class TrustTunnelVpnService : VpnService() {
     private val dnsIpToDomain = ConcurrentHashMap<String, DnsReverseEntry>()
     @Volatile
     private var lastDnsConfigKey: String = ""
+    @Volatile
+    private var lastWorkingDirectDnsIp: ByteArray? = null
     private val inFlightDns = ConcurrentHashMap<String, CompletableDeferred<ByteArray?>>()
     private val lastTcpPruneMs = AtomicLong(0L)
     private val lastFinPruneMs = AtomicLong(0L)
@@ -119,6 +122,7 @@ class TrustTunnelVpnService : VpnService() {
             val prev = lastUnderlyingNetwork
             lastUnderlyingNetwork = network
             if (prev != null && prev != network) {
+                lastWorkingDirectDnsIp = null
                 // Close stale pooled HTTP/2 sockets left half-open across Wi-Fi <-> cellular handovers
                 Http2ConnectionPool.closeScope("vpn")
             }
@@ -127,6 +131,7 @@ class TrustTunnelVpnService : VpnService() {
         override fun onLost(network: Network) {
             if (!running.get()) return
             if (lastUnderlyingNetwork == network) {
+                lastWorkingDirectDnsIp = null
                 runCatching { setUnderlyingNetworks(null) }
             }
         }
@@ -157,6 +162,16 @@ class TrustTunnelVpnService : VpnService() {
         if (parts.size != 4) return null
         return ByteArray(4) { i -> parts[i].toInt().toByte() }
     }
+
+    private fun getSystemIpv4DnsServers(): List<ByteArray> {
+        val cm = getSystemService(ConnectivityManager::class.java) ?: return emptyList()
+        val network = lastUnderlyingNetwork ?: cm.activeNetwork ?: return emptyList()
+        val servers = runCatching { cm.getLinkProperties(network)?.dnsServers }.getOrNull() ?: return emptyList()
+        return filterSystemIpv4Dns(servers)
+    }
+
+    private fun formatIpv4(ip: ByteArray): String =
+        "${ip[0].toInt() and 0xFF}.${ip[1].toInt() and 0xFF}.${ip[2].toInt() and 0xFF}.${ip[3].toInt() and 0xFF}"
 
     private val screenInteractive = AtomicBoolean(true)
     private var screenReceiverRegistered = false
@@ -514,6 +529,7 @@ class TrustTunnelVpnService : VpnService() {
         proxiedUdpFlows.clear()
         dnsCache.clear()
         dnsIpToDomain.clear()
+        lastWorkingDirectDnsIp = null
         inFlightDns.values.forEach { it.cancel() }
         inFlightDns.clear()
         tcpSessions.values.forEach { it.close(asyncStreamClose = false) }
@@ -791,6 +807,7 @@ class TrustTunnelVpnService : VpnService() {
             lastDnsConfigKey = dnsConfigKey
             dnsCache.clear()
             dnsIpToDomain.clear()
+            lastWorkingDirectDnsIp = null
         }
         val cacheKey = if (qtype > 0 && queryPayload.size >= 12) "$domain|$qtype" else null
         val now = System.currentTimeMillis()
@@ -825,9 +842,10 @@ class TrustTunnelVpnService : VpnService() {
             VpnDnsMode.DIRECT_FIRST -> true
             VpnDnsMode.AUTO -> action == RouteAction.DIRECT || profile == null
         }
-        scope.launch {
+        scope.launch(relayDispatcher) {
             var responseBytes: ByteArray? = null
             var usedTunnel = false
+            var usedDirectDnsIpStr: String? = null
             var ownDeferred: CompletableDeferred<ByteArray?>? = null
 
             if (cacheKey != null) {
@@ -858,9 +876,39 @@ class TrustTunnelVpnService : VpnService() {
             try {
                 // 1. Try protected direct UDP first according to VPN DNS mode
                 if (tryDirectFirst) {
-                    val directTargetIp = customDnsIpv4 ?: dstIp
-                    val directTargetPort = if (customDnsIpv4 != null) 53 else dstPort
-                    responseBytes = sendDirectDnsUdp(directTargetIp, directTargetPort, queryPayload, timeoutMs = 1_200)
+                    val useLocalDirectFallback = action == RouteAction.DIRECT &&
+                        dnsSettings.dnsMode != VpnDnsMode.TUNNEL_ONLY &&
+                        customDnsIpv4 == null
+                    if (useLocalDirectFallback) {
+                        val cachedWorking = lastWorkingDirectDnsIp
+                        val candidates = ArrayList<ByteArray>(4)
+                        if (cachedWorking != null) candidates.add(cachedWorking)
+                        if (candidates.none { it.contentEquals(dstIp) }) candidates.add(dstIp)
+                        for (sysDns in getSystemIpv4DnsServers()) {
+                            if (candidates.none { it.contentEquals(sysDns) }) candidates.add(sysDns)
+                        }
+                        for (candidate in candidates) {
+                            val timeout = if (candidates.size > 1 || profile != null) 700 else 1_200
+                            val candidatePort = if (candidate.contentEquals(dstIp)) dstPort else 53
+                            val resp = sendDirectDnsUdp(candidate, candidatePort, queryPayload, timeoutMs = timeout)
+                            if (resp != null) {
+                                responseBytes = resp
+                                lastWorkingDirectDnsIp = candidate
+                                usedDirectDnsIpStr = formatIpv4(candidate)
+                                break
+                            } else if (cachedWorking != null && candidate.contentEquals(cachedWorking)) {
+                                lastWorkingDirectDnsIp = null
+                            }
+                        }
+                    } else {
+                        val directTargetIp = customDnsIpv4 ?: dstIp
+                        val directTargetPort = if (customDnsIpv4 != null) 53 else dstPort
+                        val timeout = if (profile != null) 1_000 else 1_200
+                        responseBytes = sendDirectDnsUdp(directTargetIp, directTargetPort, queryPayload, timeoutMs = timeout)
+                        if (responseBytes != null) {
+                            usedDirectDnsIpStr = formatIpv4(directTargetIp)
+                        }
+                    }
                 }
 
                 // 2. Otherwise (or on direct UDP timeout), resolve DNS-over-TCP through TrustTunnel
@@ -943,6 +991,7 @@ class TrustTunnelVpnService : VpnService() {
             if (VpnRuntimeBus.logSettings.enabled && VpnRuntimeBus.logSettings.logDns) {
                 val loggedDnsIp = when {
                     usedTunnel -> effectiveDnsIp
+                    usedDirectDnsIpStr != null -> usedDirectDnsIpStr
                     customDnsIpv4 != null -> dnsSettings.customDnsServer.trim()
                     else -> dstIpStr
                 }
@@ -2123,11 +2172,31 @@ class TrustTunnelVpnService : VpnService() {
         private const val MAX_CLIENT_HELLO_SNIFF_BYTES = 8_192
         private const val TLS_HELLO_WAIT_TIMEOUT_MS = 150L
         private const val TCP_MSS = 1360
-        private const val MAX_ICMP_PER_SEC = 10
+        private const val MAX_ICMP_PER_SEC = 120
         private const val MAX_RST_PER_SEC = 20
         private const val UDP2_MAX_BACKOFF_MS = 5 * 60 * 1000L
         private const val UDP2_ERROR_LOG_THROTTLE_MS = 60_000L
         private val TUN_CLIENT_IPV4 = byteArrayOf(10, 233.toByte(), 233.toByte(), 1)
+
+        internal fun filterSystemIpv4Dns(addresses: List<InetAddress>, maxCount: Int = 2): List<ByteArray> {
+            val result = ArrayList<ByteArray>(maxCount)
+            for (addr in addresses) {
+                if (result.size >= maxCount) break
+                if (addr !is Inet4Address) continue
+                val b = addr.address
+                if (b.size != 4) continue
+                val b0 = b[0].toInt() and 0xFF
+                val b1 = b[1].toInt() and 0xFF
+                val b2 = b[2].toInt() and 0xFF
+                // Exclude unspecified (0.*), loopback (127.*), and our own TUN subnet (10.233.233.*)
+                if (b0 == 0 || b0 == 127) continue
+                if (b0 == 10 && b1 == 233 && b2 == 233) continue
+                if (result.none { it.contentEquals(b) }) {
+                    result.add(b)
+                }
+            }
+            return result
+        }
 
         internal suspend fun restoreRuntimeFromStorage(context: Context): TrustTunnelProfile? = runCatching {
             val prefs = context.getSharedPreferences("trustroute_prefs", Context.MODE_PRIVATE)

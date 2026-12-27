@@ -70,6 +70,7 @@ import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalLifecycleOwner
+import androidx.compose.ui.platform.LocalResources
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.style.TextAlign
@@ -93,6 +94,7 @@ fun QrScannerDialog(
     onDismiss: () -> Unit
 ) {
     val context = LocalContext.current
+    val resources = LocalResources.current
     val scope = rememberCoroutineScope()
 
     var hasCameraPermission by remember {
@@ -180,7 +182,7 @@ fun QrScannerDialog(
                         hasFlashUnit = camera.cameraInfo.hasFlashUnit()
                     },
                     onCameraError = { errMsg ->
-                        statusError = context.getString(R.string.qr_scanner_camera_error, errMsg)
+                        statusError = resources.getString(R.string.qr_scanner_camera_error, errMsg)
                     }
                 )
 

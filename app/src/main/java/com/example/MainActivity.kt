@@ -211,6 +211,7 @@ private fun TrustRouteApp(
     var pendingInstallRelease by remember { mutableStateOf<GitHubReleaseInfo?>(null) }
     var pendingPermissionHint by remember { mutableStateOf(false) }
     val snackbarHostState = remember { SnackbarHostState() }
+    val resources = LocalResources.current
 
     val installPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
@@ -223,7 +224,7 @@ private fun TrustRouteApp(
             pendingInstallRelease = null
             AppUpdateManager.launchApkInstaller(context, file).onFailure { err ->
                 val msg = err.localizedMessage ?: err::class.java.simpleName
-                vm.reportUpdateInstallError(context.getString(R.string.update_err_install, msg), rel)
+                vm.reportUpdateInstallError(resources.getString(R.string.update_err_install, msg), rel)
             }
         }
     }
@@ -237,7 +238,7 @@ private fun TrustRouteApp(
                 installPermissionLauncher.launch(AppUpdateManager.buildUnknownSourcesSettingsIntent(context))
             }.onFailure { err ->
                 val msg = err.localizedMessage ?: err::class.java.simpleName
-                vm.reportUpdateInstallError(context.getString(R.string.update_err_install, msg), release)
+                vm.reportUpdateInstallError(resources.getString(R.string.update_err_install, msg), release)
             }
             return
         }
@@ -246,7 +247,7 @@ private fun TrustRouteApp(
         pendingInstallRelease = null
         AppUpdateManager.launchApkInstaller(context, apkFile).onFailure { err ->
             val msg = err.localizedMessage ?: err::class.java.simpleName
-            vm.reportUpdateInstallError(context.getString(R.string.update_err_install, msg), release)
+            vm.reportUpdateInstallError(resources.getString(R.string.update_err_install, msg), release)
         }
     }
 

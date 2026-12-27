@@ -73,6 +73,7 @@ fun ChangelogSheet(
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
     val currentVersion = remember(context) { AppUpdateManager.readAppVersion(context) }
+    val defaultNetworkErr = stringResource(R.string.update_err_network)
 
     var uiState by remember { mutableStateOf<ChangelogUiState>(ChangelogUiState.Loading) }
 
@@ -84,8 +85,7 @@ fun ChangelogSheet(
                     uiState = ChangelogUiState.Loaded(list)
                 }
                 .onFailure { err ->
-                    val msg = err.localizedMessage?.takeIf { it.isNotBlank() }
-                        ?: context.getString(R.string.update_err_network)
+                    val msg = err.localizedMessage?.takeIf { it.isNotBlank() } ?: defaultNetworkErr
                     uiState = ChangelogUiState.Error(msg)
                 }
         }

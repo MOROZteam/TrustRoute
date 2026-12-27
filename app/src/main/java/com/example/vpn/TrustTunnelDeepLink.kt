@@ -3,7 +3,6 @@ package com.example.vpn
 import com.example.LocaleHelper
 import java.io.ByteArrayOutputStream
 import java.nio.charset.StandardCharsets
-import java.util.Base64
 
 /**
  * Spec-accurate parser and encoder for official TrustTunnel deep-link URIs:
@@ -54,7 +53,7 @@ object TrustTunnelDeepLink {
             3 -> "$normalizedB64="
             else -> normalizedB64
         }
-        val bytes = Base64.getDecoder().decode(padded)
+        val bytes = Base64Compat.decode(padded)
 
         var hostname = ""
         val addresses = ArrayList<String>()
@@ -86,7 +85,7 @@ object TrustTunnelDeepLink {
                 TAG_SKIP_VERIFICATION -> if (length >= 1) skipVerification = bytes[nextAfterLen].toInt() != 0
                 TAG_CERTIFICATE -> if (length > 0) {
                     val certBytes = bytes.copyOfRange(nextAfterLen, valueEnd)
-                    certificateDerBase64 = Base64.getEncoder().encodeToString(certBytes)
+                    certificateDerBase64 = Base64Compat.encode(certBytes)
                 }
                 TAG_NAME -> displayName = String(bytes, nextAfterLen, length, StandardCharsets.UTF_8)
                 else -> Unit // skip unknown future tags safely
@@ -141,7 +140,7 @@ object TrustTunnelDeepLink {
             writeTlvBool(out, TAG_SKIP_VERIFICATION, true)
         }
         if (profile.certificateDerBase64.isNotBlank()) {
-            runCatching { Base64.getDecoder().decode(profile.certificateDerBase64) }.getOrNull()?.let { derBytes ->
+            runCatching { Base64Compat.decode(profile.certificateDerBase64) }.getOrNull()?.let { derBytes ->
                 if (derBytes.isNotEmpty()) {
                     writeTlsVarint(out, TAG_CERTIFICATE)
                     writeTlsVarint(out, derBytes.size)
@@ -153,7 +152,7 @@ object TrustTunnelDeepLink {
             writeTlvString(out, TAG_NAME, profile.name.trim())
         }
 
-        val b64 = Base64.getUrlEncoder().withoutPadding().encodeToString(out.toByteArray())
+        val b64 = Base64Compat.encodeUrlNoPadding(out.toByteArray())
         return "tt://?$b64"
     }
 

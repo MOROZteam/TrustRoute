@@ -110,7 +110,7 @@ object Http2ConnectionPool {
 
         // Slow path: establish one new TLS + h2 connection and register it in the pool
         val sslSocket = socketOpener()
-        val alpn = sslSocket.applicationProtocol.orEmpty()
+        val alpn = TlsAlpnCompat.getApplicationProtocol(sslSocket)
         if (alpn != "h2") {
             nonH2Cache[key] = System.currentTimeMillis() + NON_H2_CACHE_TTL_MS
             return SocketTunnelStream(sslSocket).also {

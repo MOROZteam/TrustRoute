@@ -25,7 +25,6 @@ import java.security.SecureRandom
 import java.security.cert.CertPathValidatorException
 import java.security.cert.CertificateFactory
 import java.security.cert.X509Certificate
-import java.util.Base64
 import javax.net.ssl.SNIHostName
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLEngine
@@ -657,7 +656,7 @@ object TrustTunnelProtocolClient {
 
         return pinnedFactoryCache.getOrPut(certB64) {
             runCatching {
-                val derBytes = Base64.getDecoder().decode(certB64)
+                val derBytes = Base64Compat.decode(certB64)
                 val cf = CertificateFactory.getInstance("X.509")
                 val certs = cf.generateCertificates(ByteArrayInputStream(derBytes))
                 if (certs.isEmpty()) return@runCatching defaultSocketFactory
@@ -687,7 +686,7 @@ object TrustTunnelProtocolClient {
                 connectTimeoutMs = 8_000,
                 readTimeoutMs = 8_000
             )
-            val alpn = sslSocket.applicationProtocol.orEmpty().ifBlank { "http/1.1" }
+            val alpn = TlsAlpnCompat.getApplicationProtocol(sslSocket).ifBlank { "http/1.1" }
             val cipher = sslSocket.session.cipherSuite ?: ""
             val protocol = sslSocket.session.protocol ?: "TLS"
             val authHeader = buildProxyAuthHeader(profile)
@@ -801,7 +800,7 @@ object TrustTunnelProtocolClient {
             readTimeoutMs = HANDSHAKE_READ_TIMEOUT_MS,
             ipv4Only = ipv4Only
         )
-        val alpn = sslSocket.applicationProtocol.orEmpty()
+        val alpn = TlsAlpnCompat.getApplicationProtocol(sslSocket)
 
         return try {
             if (alpn == "h2") {
@@ -1103,10 +1102,10 @@ object TrustTunnelProtocolClient {
             readTimeoutMs = HANDSHAKE_READ_TIMEOUT_MS,
             ipv4Only = ipv4Only
         )
-        val alpn = sslSocket.applicationProtocol.orEmpty()
+        val alpn = TlsAlpnCompat.getApplicationProtocol(sslSocket)
         val authHeader = buildProxyAuthHeader(profile)
         val padding = if (profile.usePadding) randomPadding(16, 40) else null
-        val ua = "TrustRoute/Android _udp2"
+        val ua = "TrustRoute/Android"
 
         return try {
             if (alpn == "h2") {
@@ -1263,7 +1262,7 @@ object TrustTunnelProtocolClient {
                 params.serverNames = listOf(SNIHostName(sni))
             }
             // Advertise both h2 and http/1.1 so official TrustTunnelEndpoint (h2-only) & HTTP/1.1 proxies both work
-            params.applicationProtocols = arrayOf("h2", "http/1.1")
+            TlsAlpnCompat.setApplicationProtocols(params, created, arrayOf("h2", "http/1.1"))
             if (!profile.skipVerification && profile.certificateDerBase64.isBlank()) {
                 params.endpointIdentificationAlgorithm = "HTTPS"
             }
@@ -1324,7 +1323,7 @@ object TrustTunnelProtocolClient {
         val creds = "${profile.username}:${profile.password}"
         val cached = cachedAuthPair
         if (cached != null && cached.first == creds) return cached.second
-        val encoded = Base64.getEncoder().encodeToString(creds.toByteArray(StandardCharsets.UTF_8))
+        val encoded = Base64Compat.encode(creds.toByteArray(StandardCharsets.UTF_8))
         val header = "Basic $encoded"
         cachedAuthPair = creds to header
         return header
