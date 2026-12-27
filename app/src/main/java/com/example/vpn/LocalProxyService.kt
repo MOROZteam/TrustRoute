@@ -53,7 +53,7 @@ class LocalProxyService : Service() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    private val relayDispatcher = Dispatchers.IO.limitedParallelism(128)
+    private val relayDispatcher = Dispatchers.IO.limitedParallelism(256)
     private val running = AtomicBoolean(false)
     private var socksServer: ServerSocket? = null
     private var httpServer: ServerSocket? = null

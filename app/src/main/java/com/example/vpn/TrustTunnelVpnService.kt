@@ -62,7 +62,7 @@ class TrustTunnelVpnService : VpnService() {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     @OptIn(kotlinx.coroutines.ExperimentalCoroutinesApi::class)
-    private val relayDispatcher = Dispatchers.IO.limitedParallelism(128)
+    private val relayDispatcher = Dispatchers.IO.limitedParallelism(512)
     private var vpnInterface: ParcelFileDescriptor? = null
     private var tunJob: Job? = null
     private var speedJob: Job? = null
@@ -91,6 +91,7 @@ class TrustTunnelVpnService : VpnService() {
     private val lookupKey = FlowKey(0, 0, 0)
 
     private val tcpSessions = ConcurrentHashMap<FlowKey, TcpSession>()
+    private val recentlyFinClosed = ConcurrentHashMap<FlowKey, FinClosedState>()
     private val udpSessions = ConcurrentHashMap<FlowKey, UdpSession>()
     private val proxiedUdpFlows = ConcurrentHashMap<FlowKey, Long>()
     private val dnsCache = ConcurrentHashMap<String, DnsCacheEntry>()
@@ -99,6 +100,7 @@ class TrustTunnelVpnService : VpnService() {
     private var lastDnsConfigKey: String = ""
     private val inFlightDns = ConcurrentHashMap<String, CompletableDeferred<ByteArray?>>()
     private val lastTcpPruneMs = AtomicLong(0L)
+    private val lastFinPruneMs = AtomicLong(0L)
     private val lastUdpPruneMs = AtomicLong(0L)
     private val lastIcmpv4ReplyMs = AtomicLong(0L)
     private val lastIcmpv6ReplyMs = AtomicLong(0L)
@@ -132,6 +134,7 @@ class TrustTunnelVpnService : VpnService() {
 
     private data class DnsCacheEntry(val response: ByteArray, val expiresAtMs: Long)
     private data class DnsReverseEntry(val domain: String, val expiresAtMs: Long)
+    private data class FinClosedState(val serverSeqAfterFin: Long, val expiresAtMs: Long)
 
     private fun effectiveVpnDns(profile: TrustTunnelProfile): String {
         val custom = VpnRuntimeBus.vpnDnsSettings.customDnsServer.trim()
@@ -515,6 +518,7 @@ class TrustTunnelVpnService : VpnService() {
         inFlightDns.clear()
         tcpSessions.values.forEach { it.close(asyncStreamClose = false) }
         tcpSessions.clear()
+        recentlyFinClosed.clear()
         udpSessions.values.forEach { it.close() }
         udpSessions.clear()
         Http2ConnectionPool.closeScope("vpn")
@@ -672,8 +676,9 @@ class TrustTunnelVpnService : VpnService() {
             return
         }
 
-        // Reject QUIC (UDP:443) for PROXY targets with ICMP Port Unreachable so browsers fall back to TCP:443 immediately
-        if (pkt.dstPort == 443 && match.action == RouteAction.PROXY) {
+        // Reject QUIC (UDP:443) for both PROXY and DIRECT with ICMP Port Unreachable so HTTP/3 clients
+        // fall back immediately to TCP:443 (HTTP/2 with MSS=1360), avoiding TUN MTU 1400 packet drops.
+        if (pkt.dstPort == 443) {
             if (allowRateLimitedIcmp(lastIcmpv4ReplyMs, icmpv4ReplyCount, MAX_ICMP_PER_SEC)) {
                 PacketParser.buildIcmpv4PortUnreachable(raw, rawLen)?.let { icmp ->
                     writeTunPacket(icmp)
@@ -985,6 +990,7 @@ class TrustTunnelVpnService : VpnService() {
                 existing.resendSynAck()
                 return
             }
+            recentlyFinClosed.remove(queryKey)
             if (tcpSessions.size > MAX_TCP_SESSIONS) {
                 val now = System.currentTimeMillis()
                 val prevPrune = lastTcpPruneMs.get()
@@ -1015,6 +1021,28 @@ class TrustTunnelVpnService : VpnService() {
 
         if (existing == null || existing.isClosed) {
             if (existing != null) tcpSessions.remove(queryKey)
+            val finState = recentlyFinClosed[queryKey]
+            if (finState != null) {
+                val now = System.currentTimeMillis()
+                if (finState.expiresAtMs > now && pkt.payloadLength == 0) {
+                    if (pkt.isFin) {
+                        // Gracefully ACK the client's closing FIN instead of firing a disruptive RST
+                        val ackPkt = PacketParser.buildIpv4TcpPacket(
+                            srcIp = pkt.copyDstIp(raw),
+                            srcPort = pkt.dstPort,
+                            dstIp = pkt.copySrcIp(raw),
+                            dstPort = pkt.srcPort,
+                            seq = finState.serverSeqAfterFin,
+                            ack = (pkt.tcpSeq + 1L) and 0xFFFFFFFFL,
+                            flags = TCP_ACK,
+                            windowSize = 65535
+                        )
+                        writeTunPacket(ackPkt)
+                    }
+                    return
+                }
+                recentlyFinClosed.remove(queryKey, finState)
+            }
             if (allowRateLimitedIcmp(lastRstReplyMs, rstReplyCount, MAX_RST_PER_SEC)) {
                 PacketParser.buildIpv4TcpRstForOrphan(raw, pkt)?.let { rst ->
                     writeTunPacket(rst)
@@ -1131,6 +1159,28 @@ class TrustTunnelVpnService : VpnService() {
                     seq = seq,
                     ack = ack,
                     flags = flags,
+                    windowSize = windowSize
+                )
+                runCatching {
+                    out.write(ctrlPktBuf, 0, len)
+                    VpnRuntimeBus.recordRawRx(len.toLong())
+                }
+            }
+        }
+
+        private fun sendCurrentAck(ack: Long, windowSize: Int) {
+            val out = tunOutputStream ?: return
+            synchronized(tunWriteLock) {
+                val seqNow = serverSeq.get() and 0xFFFFFFFFL
+                val len = PacketParser.writeIpv4TcpPacketInto(
+                    out = ctrlPktBuf,
+                    srcIp = dstIp,
+                    srcPort = dstPort,
+                    dstIp = clientIp,
+                    dstPort = clientPort,
+                    seq = seqNow,
+                    ack = ack,
+                    flags = TCP_ACK,
                     windowSize = windowSize
                 )
                 runCatching {
@@ -1314,7 +1364,7 @@ class TrustTunnelVpnService : VpnService() {
         }
 
         private fun sendAck(ack: Long) {
-            writeControlPacket(seq = serverSeq.get(), ack = ack, flags = TCP_ACK, windowSize = advertisedWindow())
+            sendCurrentAck(ack = ack, windowSize = advertisedWindow())
         }
 
         private fun buildClientHelloSnapshot(): ByteArray? {
@@ -1582,11 +1632,12 @@ class TrustTunnelVpnService : VpnService() {
                     val n = input.read(readBuf)
                     if (n == -1) break
                     val out = tunOutputStream ?: break
-                    val baseSeq = serverSeq.getAndAdd(n.toLong()) and 0xFFFFFFFFL
                     val ackNow = clientNextSeq
                     val winNow = advertisedWindow()
                     var totalWireBytes = 0L
+                    // Advance serverSeq inside tunWriteLock so concurrent ACKs never emit a future seq ahead of data
                     synchronized(tunWriteLock) {
+                        val baseSeq = serverSeq.getAndAdd(n.toLong()) and 0xFFFFFFFFL
                         var off = 0
                         while (off < n) {
                             val chunk = minOf(TCP_MSS, n - off)
@@ -1628,13 +1679,66 @@ class TrustTunnelVpnService : VpnService() {
         private fun sendFin() {
             if (closed.get()) return
             val ackNow = synchronized(stateLock) { clientNextSeq }
-            writeControlPacket(seq = serverSeq.getAndIncrement(), ack = ackNow, flags = TCP_FIN or TCP_ACK, windowSize = 65535)
+            val out = tunOutputStream ?: return
+            val nextSeqAfterFin: Long
+            synchronized(tunWriteLock) {
+                val seqNow = serverSeq.getAndIncrement() and 0xFFFFFFFFL
+                nextSeqAfterFin = (seqNow + 1L) and 0xFFFFFFFFL
+                val len = PacketParser.writeIpv4TcpPacketInto(
+                    out = ctrlPktBuf,
+                    srcIp = dstIp,
+                    srcPort = dstPort,
+                    dstIp = clientIp,
+                    dstPort = clientPort,
+                    seq = seqNow,
+                    ack = ackNow,
+                    flags = TCP_FIN or TCP_ACK,
+                    windowSize = 65535
+                )
+                runCatching {
+                    out.write(ctrlPktBuf, 0, len)
+                    VpnRuntimeBus.recordRawRx(len.toLong())
+                }
+            }
+            val now = System.currentTimeMillis()
+            val prevPrune = lastFinPruneMs.get()
+            if (recentlyFinClosed.size >= MAX_RECENT_FIN_FLOWS &&
+                now - prevPrune >= 2_000L &&
+                lastFinPruneMs.compareAndSet(prevPrune, now)
+            ) {
+                recentlyFinClosed.entries.removeIf { it.value.expiresAtMs <= now }
+                if (recentlyFinClosed.size >= MAX_RECENT_FIN_FLOWS) recentlyFinClosed.clear()
+            }
+            recentlyFinClosed[key] = FinClosedState(
+                serverSeqAfterFin = nextSeqAfterFin,
+                expiresAtMs = now + RECENT_FIN_GRACE_MS
+            )
         }
 
         private fun closeWithRst() {
             if (closed.compareAndSet(false, true)) {
                 val ackNow = synchronized(stateLock) { clientNextSeq }
-                writeControlPacket(seq = serverSeq.get(), ack = ackNow, flags = TCP_RST or TCP_ACK, windowSize = 65535)
+                val out = tunOutputStream
+                if (out != null) {
+                    synchronized(tunWriteLock) {
+                        val seqNow = serverSeq.get() and 0xFFFFFFFFL
+                        val len = PacketParser.writeIpv4TcpPacketInto(
+                            out = ctrlPktBuf,
+                            srcIp = dstIp,
+                            srcPort = dstPort,
+                            dstIp = clientIp,
+                            dstPort = clientPort,
+                            seq = seqNow,
+                            ack = ackNow,
+                            flags = TCP_RST or TCP_ACK,
+                            windowSize = 65535
+                        )
+                        runCatching {
+                            out.write(ctrlPktBuf, 0, len)
+                            VpnRuntimeBus.recordRawRx(len.toLong())
+                        }
+                    }
+                }
                 cleanup()
             }
         }
@@ -1882,7 +1986,7 @@ class TrustTunnelVpnService : VpnService() {
                 try {
                     val ds = DatagramSocket()
                     protect(ds)
-                    ds.soTimeout = 15_000
+                    ds.soTimeout = 60_000
                     socket = ds
                     ds.send(DatagramPacket(firstPayload, firstPayload.size, targetAddr, dstPort))
                     VpnRuntimeBus.recordDirectTraffic(txDelta = firstPayload.size.toLong())
@@ -1901,16 +2005,18 @@ class TrustTunnelVpnService : VpnService() {
                     val resp = DatagramPacket(recvBuf, recvBuf.size)
                     while (!closed.get() && running.get()) {
                         ds.receive(resp)
-                        val replyPkt = PacketParser.buildIpv4UdpPacket(
-                            srcIp = dstIp,
-                            srcPort = dstPort,
-                            dstIp = clientIp,
-                            dstPort = clientPort,
-                            payload = resp.data,
-                            payloadLength = resp.length
-                        )
-                        writeTunPacket(replyPkt)
-                        VpnRuntimeBus.recordDirectTraffic(rxDelta = resp.length.toLong())
+                        if (resp.length <= 1372) {
+                            val replyPkt = PacketParser.buildIpv4UdpPacket(
+                                srcIp = dstIp,
+                                srcPort = dstPort,
+                                dstIp = clientIp,
+                                dstPort = clientPort,
+                                payload = resp.data,
+                                payloadLength = resp.length
+                            )
+                            writeTunPacket(replyPkt)
+                            VpnRuntimeBus.recordDirectTraffic(rxDelta = resp.length.toLong())
+                        }
                     }
                 } catch (_: Exception) {
                     // Timeout or closed
@@ -2009,6 +2115,8 @@ class TrustTunnelVpnService : VpnService() {
         private const val MAX_DNS_CACHE_ENTRIES = 512
         private const val DNS_TYPE_AAAA = 28
         private const val MAX_TCP_SESSIONS = 256
+        private const val MAX_RECENT_FIN_FLOWS = 128
+        private const val RECENT_FIN_GRACE_MS = 5_000L
         private const val MAX_UDP_SESSIONS = 192
         private const val MAX_QUEUED_WRITE_BYTES = 256L * 1024L
         private const val UNCONNECTED_TCP_TIMEOUT_MS = 15_000L

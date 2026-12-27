@@ -1027,5 +1027,93 @@ class TrustTunnelProtocolTest {
         assertFalse(com.example.vpn.VpnDnsSettings.isValidIpLiteral("1.1.1."))
         assertFalse(com.example.vpn.VpnDnsSettings.isValidIpLiteral("dns.google"))
     }
+
+    @Test(timeout = 5_000)
+    fun http2ReusedStreamRefusedPreservesActiveStreamAndRetries() {
+        val server = java.net.ServerSocket(0)
+        val serverThread = Thread {
+            server.accept().use { sock ->
+                val ins = DataInputStream(sock.getInputStream())
+                val outs = sock.getOutputStream()
+                val outLock = Any()
+
+                fun writeFrame(type: Int, flags: Int, sid: Int, payload: ByteArray) {
+                    val hdr = byteArrayOf(
+                        ((payload.size ushr 16) and 0xFF).toByte(),
+                        ((payload.size ushr 8) and 0xFF).toByte(),
+                        (payload.size and 0xFF).toByte(),
+                        type.toByte(),
+                        flags.toByte(),
+                        ((sid ushr 24) and 0x7F).toByte(),
+                        ((sid ushr 16) and 0xFF).toByte(),
+                        ((sid ushr 8) and 0xFF).toByte(),
+                        (sid and 0xFF).toByte()
+                    )
+                    synchronized(outLock) {
+                        outs.write(hdr)
+                        if (payload.isNotEmpty()) outs.write(payload)
+                        outs.flush()
+                    }
+                }
+
+                ins.readFully(ByteArray(24)) // preface
+                writeFrame(0x4, 0x0, 0, ByteArray(0))
+
+                val hdr = ByteArray(9)
+                while (true) {
+                    try {
+                        ins.readFully(hdr)
+                    } catch (_: Exception) {
+                        break
+                    }
+                    val len = ((hdr[0].toInt() and 0xFF) shl 16) or ((hdr[1].toInt() and 0xFF) shl 8) or (hdr[2].toInt() and 0xFF)
+                    val type = hdr[3].toInt() and 0xFF
+                    val flags = hdr[4].toInt() and 0xFF
+                    val sid = ((hdr[5].toInt() and 0x7F) shl 24) or ((hdr[6].toInt() and 0xFF) shl 16) or ((hdr[7].toInt() and 0xFF) shl 8) or (hdr[8].toInt() and 0xFF)
+                    val payload = ByteArray(len).also { if (len > 0) ins.readFully(it) }
+
+                    when (type) {
+                        0x4 -> if ((flags and 0x1) == 0) writeFrame(0x4, 0x1, 0, ByteArray(0))
+                        0x1 -> {
+                            if (sid == 1) {
+                                writeFrame(0x1, 0x4, sid, byteArrayOf(0x88.toByte())) // 200 OK
+                            } else {
+                                // Send RST_STREAM with REFUSED_STREAM (7) on reused stream 3
+                                writeFrame(0x3, 0x0, sid, byteArrayOf(0x00, 0x00, 0x00, 0x07))
+                            }
+                        }
+                        0x0 -> writeFrame(0x0, 0x1, sid, payload)
+                    }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val clientSock = java.net.Socket("127.0.0.1", server.localPort)
+        val conn = com.example.vpn.Http2MultiplexedConnection(clientSock)
+        try {
+            conn.start()
+            val s1 = conn.openStream("first.example:443", null, null, 5_000, isReused = false)!!
+            var refusedEx: com.example.vpn.Http2ConnectionPool.ConnectionUnavailableException? = null
+            try {
+                conn.openStream("second.example:443", null, null, 5_000, isReused = true)
+            } catch (e: com.example.vpn.Http2ConnectionPool.ConnectionUnavailableException) {
+                refusedEx = e
+            }
+            assertNotNull("Expected ConnectionUnavailableException for REFUSED_STREAM", refusedEx)
+            assertFalse("REFUSED_STREAM must not tear down active stream 1", refusedEx!!.shouldCloseConnection)
+            assertTrue("Connection should remain alive for active stream 1", conn.isAlive)
+
+            val msg = "still-alive".toByteArray()
+            s1.outputStream.write(msg); s1.outputStream.flush()
+            val echo = ByteArray(msg.size)
+            DataInputStream(s1.inputStream).readFully(echo)
+            assertArrayEquals(msg, echo)
+            s1.close()
+        } finally {
+            conn.close()
+            server.close()
+            serverThread.join(1_000)
+        }
+    }
 }
 

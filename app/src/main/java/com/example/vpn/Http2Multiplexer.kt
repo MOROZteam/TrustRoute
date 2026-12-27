@@ -91,7 +91,7 @@ object Http2ConnectionPool {
         val existing = pickHealthyConnection(key)
         if (existing != null) {
             try {
-                val stream = existing.openStream(authority, authHeader, paddingHeader, readTimeoutMs)
+                val stream = existing.openStream(authority, authHeader, paddingHeader, readTimeoutMs, isReused = true)
                 if (stream != null) return stream
             } catch (e: StreamRejectedOnReusedConnectionException) {
                 // Server rejected a multiplexed stream (>1): fall back cleanly for this endpoint
@@ -99,8 +99,11 @@ object Http2ConnectionPool {
                     singleStreamOnlyCache[key] = System.currentTimeMillis() + SINGLE_STREAM_CACHE_TTL_MS
                 }
                 throw e.cause ?: IOException(e.message)
-            } catch (_: ConnectionUnavailableException) {
-                removeConnection(key, existing)
+            } catch (e: ConnectionUnavailableException) {
+                if (e.shouldCloseConnection) {
+                    removeConnection(key, existing)
+                    runCatching { existing.close() }
+                }
                 // Fall through and open a fresh connection once
             }
         }
@@ -216,7 +219,10 @@ object Http2ConnectionPool {
     }
 
     internal class NonH2NegotiatedException(val socket: SSLSocket) : Exception()
-    internal class ConnectionUnavailableException(cause: Throwable? = null) : Exception(cause)
+    internal class ConnectionUnavailableException(
+        cause: Throwable? = null,
+        val shouldCloseConnection: Boolean = true
+    ) : Exception(cause)
     internal class StreamRejectedOnReusedConnectionException(
         val isRefusedMultiplex: Boolean,
         cause: Throwable?
@@ -314,7 +320,8 @@ internal class Http2MultiplexedConnection(
         proxyAuthHeader: String?,
         paddingHeader: String?,
         readTimeoutMs: Int,
-        userAgent: String = "TrustRoute/Android"
+        userAgent: String = "TrustRoute/Android",
+        isReused: Boolean = false
     ): TunnelStream? {
         if (!isAlive) return null
         cancelIdleClose()
@@ -356,13 +363,23 @@ internal class Http2MultiplexedConnection(
             throw Http2ConnectionPool.ConnectionUnavailableException(e)
         }
 
+        val headersTimeoutMs = if (isReused && sId > 1) REUSED_HANDSHAKE_TIMEOUT_MS else HANDSHAKE_TIMEOUT_MS
         val status = try {
-            stream.awaitHeaders(HANDSHAKE_TIMEOUT_MS)
+            stream.awaitHeaders(headersTimeoutMs)
         } catch (e: Exception) {
             removeStream(sId)
             if (e is Http2ConnectionPool.ConnectionUnavailableException) throw e
             val isRefused = e is RstStreamException && (e.code == ERR_REFUSED_STREAM || e.code == ERR_ENHANCE_YOUR_CALM)
+            if (isReused && sId > 1 && e is java.net.SocketTimeoutException) {
+                // Silently dropped NAT / half-open pooled connection: evict and transparently retry on a fresh socket
+                throw Http2ConnectionPool.ConnectionUnavailableException(e, shouldCloseConnection = true)
+            }
             if (sId > 1 && isRefused) {
+                // Per RFC 7540 §8.1.4 REFUSED_STREAM means the server did not process the stream;
+                // retry on a fresh socket without tearing down other active streams on this connection.
+                if (isReused) {
+                    throw Http2ConnectionPool.ConnectionUnavailableException(e, shouldCloseConnection = false)
+                }
                 throw Http2ConnectionPool.StreamRejectedOnReusedConnectionException(true, e)
             }
             throw e
@@ -659,7 +676,7 @@ internal class Http2MultiplexedConnection(
                 while (!headersReady && streamError == null && !localClosed && !closed.get()) {
                     val waitMs = deadline - System.currentTimeMillis()
                     if (waitMs <= 0L) {
-                        throw IOException(
+                        throw java.net.SocketTimeoutException(
                             if (LocaleHelper.isRussian()) "Таймаут ответа HTTP/2" else "HTTP/2 response timeout"
                         )
                     }
@@ -923,6 +940,7 @@ internal class Http2MultiplexedConnection(
         private const val MAX_ALLOWED_FRAME_SIZE = 1_048_576
         private const val MAX_STREAM_ID = 0x7FFF_F000
         private const val HANDSHAKE_TIMEOUT_MS = 10_000L
+        private const val REUSED_HANDSHAKE_TIMEOUT_MS = 5_000L
 
         private const val TYPE_DATA = 0x0
         private const val TYPE_HEADERS = 0x1
