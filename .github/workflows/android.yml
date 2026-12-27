@@ -66,6 +66,50 @@ jobs:
             fi
           fi
 
+      - name: Cache Robolectric runtime artifacts
+        uses: actions/cache@v4
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: ${{ runner.os }}-robolectric-${{ hashFiles('gradle/libs.versions.toml', 'app/src/test/resources/robolectric.properties') }}
+          restore-keys: |
+            ${{ runner.os }}-robolectric-
+
+      - name: Pre-fetch Robolectric SDK 36 artifact (with retries and mirror fallback)
+        run: |
+          VER="16-robolectric-13921718-i7"
+          REL="org/robolectric/android-all-instrumented/${VER}"
+          DEST="${HOME}/.m2/repository/${REL}"
+          BASE="android-all-instrumented-${VER}"
+          mkdir -p "${DEST}"
+          fetch_file() {
+            local file="$1"
+            if [ -s "${DEST}/${file}" ]; then
+              return 0
+            fi
+            for repo in \
+              "https://maven-central.storage-download.googleapis.com/maven2" \
+              "https://repo1.maven.org/maven2"; do
+              if curl -fL --retry 5 --retry-all-errors --retry-delay 5 --connect-timeout 20 \
+                -o "${DEST}/${file}.tmp" "${repo}/${REL}/${file}"; then
+                mv "${DEST}/${file}.tmp" "${DEST}/${file}"
+                return 0
+              fi
+              rm -f "${DEST}/${file}.tmp"
+            done
+            return 1
+          }
+          for f in "${BASE}.pom" "${BASE}.pom.sha512" "${BASE}.jar.sha512" "${BASE}.jar"; do
+            fetch_file "$f" || echo "::warning::Could not pre-fetch ${f}; Robolectric will attempt direct fetch"
+          done
+          if [ -s "${DEST}/${BASE}.jar" ] && [ -s "${DEST}/${BASE}.jar.sha512" ]; then
+            EXPECTED="$(tr -d '[:space:]' < "${DEST}/${BASE}.jar.sha512")"
+            ACTUAL="$(sha512sum "${DEST}/${BASE}.jar" | awk '{print $1}')"
+            if [ "${EXPECTED}" != "${ACTUAL}" ]; then
+              echo "::warning::Checksum mismatch for ${BASE}.jar; removing cached file"
+              rm -f "${DEST}/${BASE}.jar"
+            fi
+          fi
+
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
