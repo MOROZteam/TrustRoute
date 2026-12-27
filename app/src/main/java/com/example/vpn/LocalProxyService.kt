@@ -98,6 +98,12 @@ class LocalProxyService : Service() {
     @Volatile
     private var udp2Relay: LocalProxyUdp2Relay? = null
     private val udp2RelayLock = Any()
+    private val domainIpv4RetryCache = ConcurrentHashMap<String, CachedIpv4Fallback>()
+
+    private data class CachedIpv4Fallback(
+        val ipv4: String?,
+        val expiresAtMs: Long
+    )
 
     private fun getOrCreateUdp2Relay(profile: TrustTunnelProfile): LocalProxyUdp2Relay {
         udp2Relay?.let { return it }
@@ -392,6 +398,7 @@ class LocalProxyService : Service() {
             udp2Relay = null
         }
         Http2ConnectionPool.closeScope("proxy")
+        domainIpv4RetryCache.clear()
         activeCount.set(0)
         VpnRuntimeBus.setActiveTcpFlows(0)
         lastNotifTitle = null
@@ -695,22 +702,21 @@ class LocalProxyService : Service() {
             else -> initialTargetHost
         }
 
+        var usedIpFallback = false
         val upstream = try {
             if (match.action == RouteAction.DIRECT) {
                 val directTarget = if (isBenchmarkIp && sniffedHost != null) sniffedHost else initialTargetHost
                 TrustTunnelProtocolClient.openDirectTcp(directTarget, dstPort, ipv4Only = disableIpv6)
             } else {
-                try {
-                    TrustTunnelProtocolClient.openTcpTunnel(profile, primaryProxyHost, dstPort, ipv4Only = disableIpv6)
-                } catch (firstErr: Exception) {
-                    val canRetryAlt = secondaryProxyHost != primaryProxyHost &&
-                        TrustTunnelProtocolClient.isRetryableConnectError(firstErr)
-                    if (canRetryAlt) {
-                        TrustTunnelProtocolClient.openTcpTunnel(profile, secondaryProxyHost, dstPort, ipv4Only = disableIpv6)
-                    } else {
-                        throw firstErr
-                    }
-                }
+                val (stream, didFallbackIp) = openProxyTunnelWithRetry(
+                    profile = profile,
+                    primaryHost = primaryProxyHost,
+                    secondaryHost = secondaryProxyHost,
+                    dstPort = dstPort,
+                    disableIpv6 = disableIpv6
+                )
+                usedIpFallback = didFallbackIp
+                stream
             }
         } catch (e: Exception) {
             val isIpv6Rst = isIpv6Target && TrustTunnelProtocolClient.isRstStreamError(e)
@@ -737,13 +743,14 @@ class LocalProxyService : Service() {
             return
         }
 
+        val finalRuleLabel = if (usedIpFallback) "$ruleLabel (IP)" else ruleLabel
         upstream.use { tunnel ->
             if (match.action == RouteAction.DIRECT) {
                 VpnRuntimeBus.incDirectFlow()
             } else {
                 VpnRuntimeBus.incProxiedFlow()
             }
-            VpnRuntimeBus.addLog(effectiveHost, initialTargetHost, dstPort, RouteProtocol.TCP, match.action, ruleLabel, sniffedHost != null)
+            VpnRuntimeBus.addLog(effectiveHost, initialTargetHost, dstPort, RouteProtocol.TCP, match.action, finalRuleLabel, sniffedHost != null)
             if (!successSent) sendSuccess()
             if (bufferedBytes.isNotEmpty()) {
                 tunnel.outputStream.write(bufferedBytes)
@@ -756,6 +763,125 @@ class LocalProxyService : Service() {
             }
             relayStreams(client, tunnel, isProxy = match.action != RouteAction.DIRECT)
         }
+    }
+
+    private fun openProxyTunnelWithRetry(
+        profile: TrustTunnelProfile,
+        primaryHost: String,
+        secondaryHost: String,
+        dstPort: Int,
+        disableIpv6: Boolean
+    ): Pair<TunnelStream, Boolean> {
+        val isDomainPrimary = IpParser.parseIpBytes(primaryHost) == null && !PacketParser.isBenchmarkIpv4Host(primaryHost)
+        val cacheKey = primaryHost.trim().trimEnd('.').lowercase()
+
+        if (isDomainPrimary) {
+            val cached = domainIpv4RetryCache[cacheKey]
+            if (cached != null) {
+                if (cached.expiresAtMs > System.currentTimeMillis() && cached.ipv4 != null) {
+                    try {
+                        val stream = TrustTunnelProtocolClient.openTcpTunnel(profile, cached.ipv4, dstPort, ipv4Only = disableIpv6)
+                        return stream to true
+                    } catch (cachedErr: Exception) {
+                        if (!TrustTunnelProtocolClient.isRetryableConnectError(cachedErr)) throw cachedErr
+                        domainIpv4RetryCache.remove(cacheKey, cached)
+                    }
+                } else if (cached.expiresAtMs <= System.currentTimeMillis()) {
+                    domainIpv4RetryCache.remove(cacheKey, cached)
+                }
+            }
+        }
+
+        val firstErr = try {
+            val stream = TrustTunnelProtocolClient.openTcpTunnel(profile, primaryHost, dstPort, ipv4Only = disableIpv6)
+            return stream to false
+        } catch (e: Exception) {
+            e
+        }
+
+        if (!TrustTunnelProtocolClient.isRetryableConnectError(firstErr)) throw firstErr
+
+        if (secondaryHost != primaryHost) {
+            val stream = TrustTunnelProtocolClient.openTcpTunnel(profile, secondaryHost, dstPort, ipv4Only = disableIpv6)
+            return stream to (IpParser.parseIpBytes(secondaryHost) != null)
+        }
+
+        if (!isDomainPrimary) throw firstErr
+
+        val now = System.currentTimeMillis()
+        val negCached = domainIpv4RetryCache[cacheKey]
+        if (negCached != null && negCached.ipv4 == null && negCached.expiresAtMs > now) {
+            throw firstErr
+        }
+
+        val (candidates, ttlSec) = resolveFallbackIpv4s(profile, primaryHost, disableIpv6)
+        var lastErr: Exception = firstErr
+        for (ip in candidates.take(MAX_FALLBACK_IPV4_ATTEMPTS)) {
+            try {
+                val stream = TrustTunnelProtocolClient.openTcpTunnel(profile, ip, dstPort, ipv4Only = disableIpv6)
+                cacheDomainIpv4Fallback(cacheKey, ip, ttlSec.coerceIn(30L, 300L) * 1_000L)
+                return stream to true
+            } catch (e: Exception) {
+                lastErr = e
+                if (!TrustTunnelProtocolClient.isRetryableConnectError(e)) break
+            }
+        }
+        cacheDomainIpv4Fallback(cacheKey, null, NEGATIVE_FALLBACK_CACHE_TTL_MS)
+        throw lastErr
+    }
+
+    private fun cacheDomainIpv4Fallback(cacheKey: String, ipv4: String?, ttlMs: Long) {
+        val now = System.currentTimeMillis()
+        if (domainIpv4RetryCache.size >= MAX_FALLBACK_CACHE_ENTRIES) {
+            domainIpv4RetryCache.entries.removeIf { it.value.expiresAtMs <= now }
+            if (domainIpv4RetryCache.size >= MAX_FALLBACK_CACHE_ENTRIES) {
+                domainIpv4RetryCache.clear()
+            }
+        }
+        domainIpv4RetryCache[cacheKey] = CachedIpv4Fallback(ipv4, now + ttlMs)
+    }
+
+    private fun resolveFallbackIpv4s(
+        profile: TrustTunnelProfile,
+        domain: String,
+        disableIpv6: Boolean
+    ): Pair<List<String>, Long> {
+        val dnsSettings = VpnRuntimeBus.vpnDnsSettings
+        val custom = if (dnsSettings.dnsMode != VpnDnsMode.OFF) dnsSettings.customDnsServer.trim() else ""
+        val customIpv4 = custom.takeIf { PacketParser.isUsablePublicIpv4(it) }
+        val dnsServers = buildList {
+            if (customIpv4 != null) add(customIpv4)
+            add("1.1.1.1")
+            add("8.8.8.8")
+        }.distinct()
+
+        for (dnsIp in dnsServers) {
+            val resolved = runCatching {
+                TrustTunnelProtocolClient.resolveDomainIpv4sOverTunnel(
+                    profile = profile,
+                    domain = domain,
+                    dnsServerIp = dnsIp,
+                    ipv4Only = disableIpv6
+                )
+            }.getOrNull()
+            if (resolved != null && resolved.first.isNotEmpty()) {
+                return resolved
+            }
+        }
+
+        // Strict privacy: never fall back to local OS DNS in TUNNEL_ONLY mode
+        if (dnsSettings.dnsMode != VpnDnsMode.TUNNEL_ONLY) {
+            val osIpv4s = runCatching {
+                InetAddress.getAllByName(domain)
+                    .mapNotNull { it.hostAddress }
+                    .filter { PacketParser.isUsablePublicIpv4(it) }
+                    .distinct()
+            }.getOrDefault(emptyList())
+            if (osIpv4s.isNotEmpty()) {
+                return osIpv4s to 60L
+            }
+        }
+        return emptyList<String>() to 0L
     }
 
     private fun sendSocks5Reply(out: OutputStream, rep: Int) {
@@ -894,7 +1020,14 @@ class LocalProxyService : Service() {
             if (match.action == RouteAction.DIRECT) {
                 TrustTunnelProtocolClient.openDirectTcp(connectHost, dstPort, ipv4Only = disableIpv6)
             } else {
-                TrustTunnelProtocolClient.openTcpTunnel(profile, connectHost, dstPort, ipv4Only = disableIpv6)
+                val secondaryHttpHost = if (isBenchmarkIp) connectHost else if (connectHost == targetHost) effectiveHost else targetHost
+                openProxyTunnelWithRetry(
+                    profile = profile,
+                    primaryHost = connectHost,
+                    secondaryHost = secondaryHttpHost,
+                    dstPort = dstPort,
+                    disableIpv6 = disableIpv6
+                ).first
             }
         } catch (e: Exception) {
             val isIpv6Rst = isIpv6Target && TrustTunnelProtocolClient.isRstStreamError(e)
@@ -1122,6 +1255,9 @@ class LocalProxyService : Service() {
         private const val IDLE_COALESCE_MS = 1_000L
         private const val HANDSHAKE_TIMEOUT_MS = 10_000
         private const val MAX_ACTIVE_CLIENTS = 192
+        private const val MAX_FALLBACK_IPV4_ATTEMPTS = 2
+        private const val MAX_FALLBACK_CACHE_ENTRIES = 256
+        private const val NEGATIVE_FALLBACK_CACHE_TTL_MS = 20_000L
         private val EMPTY_BYTES = ByteArray(0)
         private val HTTP_200_ESTABLISHED = "HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(StandardCharsets.ISO_8859_1)
         private val HTTP_403_FORBIDDEN = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(StandardCharsets.ISO_8859_1)

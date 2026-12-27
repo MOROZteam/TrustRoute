@@ -818,6 +818,69 @@ object PacketParser {
         return result
     }
 
+    /**
+     * Builds a minimal RFC 1035 recursive DNS query (single question, class IN).
+     * Returns null if [domain] is blank or contains invalid/oversized DNS labels.
+     */
+    fun buildDnsQuery(domain: String, qtype: Int = 1, txId: Int = 0): ByteArray? {
+        val clean = domain.trim().trimEnd('.').lowercase()
+        if (clean.isEmpty() || clean.length > 253) return null
+        val labels = clean.split('.')
+        var qnameLen = 1 // trailing zero byte
+        for (label in labels) {
+            if (label.isEmpty() || label.length > 63) return null
+            for (ch in label) {
+                val ok = ch in 'a'..'z' || ch in '0'..'9' || ch == '-' || ch == '_'
+                if (!ok) return null
+            }
+            qnameLen += 1 + label.length
+        }
+        val out = ByteArray(12 + qnameLen + 4)
+        out[0] = ((txId ushr 8) and 0xFF).toByte()
+        out[1] = (txId and 0xFF).toByte()
+        out[2] = 0x01 // RD = 1
+        out[5] = 0x01 // QDCOUNT = 1
+        var pos = 12
+        for (label in labels) {
+            out[pos++] = label.length.toByte()
+            for (i in label.indices) {
+                out[pos++] = label[i].code.toByte()
+            }
+        }
+        out[pos++] = 0x00
+        out[pos++] = ((qtype ushr 8) and 0xFF).toByte()
+        out[pos++] = (qtype and 0xFF).toByte()
+        out[pos++] = 0x00
+        out[pos] = 0x01 // QCLASS = IN
+        return out
+    }
+
+    /**
+     * Returns true only for globally routable unicast IPv4 literals (excludes loopback,
+     * RFC 1918 private, link-local, multicast/reserved, and RFC 2544 Fake-IP 198.18.0.0/15).
+     */
+    fun isUsablePublicIpv4(ip: String): Boolean {
+        val parts = ip.trim().split('.')
+        if (parts.size != 4) return false
+        val o = IntArray(4)
+        for (i in 0 until 4) {
+            val v = parts[i].toIntOrNull() ?: return false
+            if (v !in 0..255) return false
+            o[i] = v
+        }
+        return when {
+            o[0] == 0 -> false
+            o[0] == 10 -> false
+            o[0] == 127 -> false
+            o[0] == 169 && o[1] == 254 -> false
+            o[0] == 172 && o[1] in 16..31 -> false
+            o[0] == 192 && o[1] == 168 -> false
+            o[0] == 198 && (o[1] == 18 || o[1] == 19) -> false
+            o[0] >= 224 -> false
+            else -> true
+        }
+    }
+
     private fun skipDnsName(data: ByteArray, start: Int): Int? {
         var pos = start
         var guard = 0

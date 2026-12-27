@@ -370,9 +370,16 @@ internal class Http2MultiplexedConnection(
             removeStream(sId)
             if (e is Http2ConnectionPool.ConnectionUnavailableException) throw e
             val isRefused = e is RstStreamException && (e.code == ERR_REFUSED_STREAM || e.code == ERR_ENHANCE_YOUR_CALM)
+            val isRetryableReusedReset = isReused && sId > 1 && e is RstStreamException &&
+                (e.code == ERR_NO_ERROR || e.code == ERR_INTERNAL_ERROR || e.code == ERR_CANCEL)
             if (isReused && sId > 1 && e is java.net.SocketTimeoutException) {
                 // Silently dropped NAT / half-open pooled connection: evict and transparently retry on a fresh socket
                 throw Http2ConnectionPool.ConnectionUnavailableException(e, shouldCloseConnection = true)
+            }
+            if (isRetryableReusedReset) {
+                // Endpoint closed/rejected the stream on a reused connection before headers:
+                // retry once on a fresh HTTP/2 socket without disrupting other active streams.
+                throw Http2ConnectionPool.ConnectionUnavailableException(e, shouldCloseConnection = false)
             }
             if (sId > 1 && isRefused) {
                 // Per RFC 7540 §8.1.4 REFUSED_STREAM means the server did not process the stream;
@@ -717,8 +724,14 @@ internal class Http2MultiplexedConnection(
 
         fun onRemoteReset(code: Int) {
             synchronized(lock) {
-                streamError = RstStreamException(code)
-                remoteEnded = true
+                // Per TrustTunnel PROTOCOL.md §10, NO_ERROR (0) after headers have been received
+                // denotes normal stream closure rather than a connection/protocol error.
+                if (headersReady && code == ERR_NO_ERROR) {
+                    remoteEnded = true
+                } else {
+                    streamError = RstStreamException(code)
+                    remoteEnded = true
+                }
                 lock.notifyAll()
             }
         }
@@ -957,7 +970,10 @@ internal class Http2MultiplexedConnection(
         private const val FLAG_PADDED = 0x8
         private const val FLAG_PRIORITY = 0x20
 
+        private const val ERR_NO_ERROR = 0
+        private const val ERR_INTERNAL_ERROR = 2
         private const val ERR_REFUSED_STREAM = 7
+        private const val ERR_CANCEL = 8
         private const val ERR_ENHANCE_YOUR_CALM = 11
 
         private fun stripPadding(payload: ByteArray, flags: Int): ByteArray {

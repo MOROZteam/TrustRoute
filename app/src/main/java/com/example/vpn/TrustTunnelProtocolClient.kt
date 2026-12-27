@@ -1063,6 +1063,31 @@ object TrustTunnelProtocolClient {
     }
 
     /**
+     * Resolves public IPv4 (A) records for [domain] over the encrypted TrustTunnel TCP:53 stream.
+     * Returns filtered IPv4 addresses paired with the clamped DNS TTL in seconds.
+     */
+    fun resolveDomainIpv4sOverTunnel(
+        profile: TrustTunnelProfile,
+        domain: String,
+        dnsServerIp: String,
+        protectSocket: ((Socket) -> Boolean)? = null,
+        ipv4Only: Boolean = false
+    ): Pair<List<String>, Long> {
+        val txId = Random.nextInt(1, 0xFFFF)
+        val query = PacketParser.buildDnsQuery(domain, qtype = 1, txId = txId) ?: return emptyList<String>() to 0L
+        val resp = resolveDnsOverTunnel(
+            profile = profile,
+            dnsServerIp = dnsServerIp,
+            queryPayload = query,
+            protectSocket = protectSocket,
+            ipv4Only = ipv4Only
+        )
+        val ips = PacketParser.extractDnsAnswerIpv4s(resp).filter { PacketParser.isUsablePublicIpv4(it) }.distinct()
+        val ttl = PacketParser.extractDnsCacheTtlSeconds(resp)
+        return ips to ttl
+    }
+
+    /**
      * Opens a protected direct TCP socket bypassing the VPN interface.
      */
     fun openDirectTcp(

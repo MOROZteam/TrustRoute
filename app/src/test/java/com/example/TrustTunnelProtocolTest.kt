@@ -1235,4 +1235,184 @@ class TrustTunnelProtocolTest {
         assertEquals(127, reply[4].toInt() and 0xFF)
         assertEquals(41234, ((reply[8].toInt() and 0xFF) shl 8) or (reply[9].toInt() and 0xFF))
     }
+
+    @Test(timeout = 5_000)
+    fun http2ReusedStreamNoErrorRetriesWithoutClosingConnection() {
+        val server = java.net.ServerSocket(0)
+        val serverThread = Thread {
+            server.accept().use { sock ->
+                val ins = DataInputStream(sock.getInputStream())
+                val outs = sock.getOutputStream()
+                val outLock = Any()
+
+                fun writeFrame(type: Int, flags: Int, sid: Int, payload: ByteArray) {
+                    val hdr = byteArrayOf(
+                        ((payload.size ushr 16) and 0xFF).toByte(),
+                        ((payload.size ushr 8) and 0xFF).toByte(),
+                        (payload.size and 0xFF).toByte(),
+                        type.toByte(),
+                        flags.toByte(),
+                        ((sid ushr 24) and 0x7F).toByte(),
+                        ((sid ushr 16) and 0xFF).toByte(),
+                        ((sid ushr 8) and 0xFF).toByte(),
+                        (sid and 0xFF).toByte()
+                    )
+                    synchronized(outLock) {
+                        outs.write(hdr)
+                        if (payload.isNotEmpty()) outs.write(payload)
+                        outs.flush()
+                    }
+                }
+
+                ins.readFully(ByteArray(24)) // preface
+                writeFrame(0x4, 0x0, 0, ByteArray(0))
+
+                val hdr = ByteArray(9)
+                while (true) {
+                    try {
+                        ins.readFully(hdr)
+                    } catch (_: Exception) {
+                        break
+                    }
+                    val len = ((hdr[0].toInt() and 0xFF) shl 16) or ((hdr[1].toInt() and 0xFF) shl 8) or (hdr[2].toInt() and 0xFF)
+                    val type = hdr[3].toInt() and 0xFF
+                    val flags = hdr[4].toInt() and 0xFF
+                    val sid = ((hdr[5].toInt() and 0x7F) shl 24) or ((hdr[6].toInt() and 0xFF) shl 16) or ((hdr[7].toInt() and 0xFF) shl 8) or (hdr[8].toInt() and 0xFF)
+                    val payload = ByteArray(len).also { if (len > 0) ins.readFully(it) }
+
+                    when (type) {
+                        0x4 -> if ((flags and 0x1) == 0) writeFrame(0x4, 0x1, 0, ByteArray(0))
+                        0x1 -> {
+                            if (sid == 1) {
+                                writeFrame(0x1, 0x4, sid, byteArrayOf(0x88.toByte())) // 200 OK
+                            } else {
+                                // Send RST_STREAM with NO_ERROR (0) on reused stream 3 before headers
+                                writeFrame(0x3, 0x0, sid, byteArrayOf(0x00, 0x00, 0x00, 0x00))
+                            }
+                        }
+                        0x0 -> writeFrame(0x0, 0x1, sid, payload)
+                    }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val clientSock = java.net.Socket("127.0.0.1", server.localPort)
+        val conn = com.example.vpn.Http2MultiplexedConnection(clientSock)
+        try {
+            conn.start()
+            val s1 = conn.openStream("first.example:443", null, null, 5_000, isReused = false)!!
+            var retryEx: com.example.vpn.Http2ConnectionPool.ConnectionUnavailableException? = null
+            try {
+                conn.openStream("dns.cloudflare.com:443", null, null, 5_000, isReused = true)
+            } catch (e: com.example.vpn.Http2ConnectionPool.ConnectionUnavailableException) {
+                retryEx = e
+            }
+            assertNotNull("Expected ConnectionUnavailableException for reused NO_ERROR RST_STREAM", retryEx)
+            assertFalse("NO_ERROR RST_STREAM on reused stream must not close active connection", retryEx!!.shouldCloseConnection)
+            assertTrue("Connection must stay alive for active stream 1", conn.isAlive)
+            s1.close()
+        } finally {
+            conn.close()
+            server.close()
+            serverThread.join(1_000)
+        }
+    }
+
+    @Test(timeout = 5_000)
+    fun http2NoErrorAfterHeadersReturnsCleanEof() {
+        val server = java.net.ServerSocket(0)
+        val serverThread = Thread {
+            server.accept().use { sock ->
+                val ins = DataInputStream(sock.getInputStream())
+                val outs = sock.getOutputStream()
+
+                fun writeFrame(type: Int, flags: Int, sid: Int, payload: ByteArray) {
+                    outs.write(byteArrayOf(
+                        ((payload.size ushr 16) and 0xFF).toByte(),
+                        ((payload.size ushr 8) and 0xFF).toByte(),
+                        (payload.size and 0xFF).toByte(),
+                        type.toByte(),
+                        flags.toByte(),
+                        ((sid ushr 24) and 0x7F).toByte(),
+                        ((sid ushr 16) and 0xFF).toByte(),
+                        ((sid ushr 8) and 0xFF).toByte(),
+                        (sid and 0xFF).toByte()
+                    ))
+                    if (payload.isNotEmpty()) outs.write(payload)
+                    outs.flush()
+                }
+
+                ins.readFully(ByteArray(24))
+                writeFrame(0x4, 0x0, 0, ByteArray(0))
+
+                val hdr = ByteArray(9)
+                while (true) {
+                    try {
+                        ins.readFully(hdr)
+                    } catch (_: Exception) {
+                        break
+                    }
+                    val len = ((hdr[0].toInt() and 0xFF) shl 16) or ((hdr[1].toInt() and 0xFF) shl 8) or (hdr[2].toInt() and 0xFF)
+                    val type = hdr[3].toInt() and 0xFF
+                    val flags = hdr[4].toInt() and 0xFF
+                    val sid = ((hdr[5].toInt() and 0x7F) shl 24) or ((hdr[6].toInt() and 0xFF) shl 16) or ((hdr[7].toInt() and 0xFF) shl 8) or (hdr[8].toInt() and 0xFF)
+                    if (len > 0) ins.readFully(ByteArray(len))
+
+                    when (type) {
+                        0x4 -> if ((flags and 0x1) == 0) writeFrame(0x4, 0x1, 0, ByteArray(0))
+                        0x1 -> {
+                            writeFrame(0x1, 0x4, sid, byteArrayOf(0x88.toByte())) // 200 OK
+                            writeFrame(0x0, 0x0, sid, "ok".toByteArray())
+                            // Graceful close via RST_STREAM NO_ERROR (0)
+                            writeFrame(0x3, 0x0, sid, byteArrayOf(0x00, 0x00, 0x00, 0x00))
+                        }
+                    }
+                }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val clientSock = java.net.Socket("127.0.0.1", server.localPort)
+        val conn = com.example.vpn.Http2MultiplexedConnection(clientSock)
+        try {
+            conn.start()
+            val stream = conn.openStream("dns.cloudflare.com:443", null, null, 5_000, isReused = false)!!
+            val buf = ByteArray(16)
+            val n1 = stream.inputStream.read(buf)
+            assertEquals("ok", String(buf, 0, n1))
+            val eof = stream.inputStream.read(buf)
+            assertEquals(-1, eof)
+            stream.close()
+        } finally {
+            conn.close()
+            server.close()
+            serverThread.join(1_000)
+        }
+    }
+
+    @Test
+    fun buildDnsQueryAndPublicIpv4Validation() {
+        val q = PacketParser.buildDnsQuery("DNS.Cloudflare.com.", qtype = 1, txId = 0x1234)!!
+        assertEquals(0x12, q[0].toInt() and 0xFF)
+        assertEquals(0x34, q[1].toInt() and 0xFF)
+        assertEquals(0x01, q[2].toInt() and 0xFF)
+        assertEquals("dns.cloudflare.com", PacketParser.extractDnsQueryDomain(q))
+        assertEquals(1, PacketParser.extractDnsQueryType(q))
+        assertEquals(null, PacketParser.buildDnsQuery(""))
+        assertEquals(null, PacketParser.buildDnsQuery("bad..domain"))
+        assertEquals(null, PacketParser.buildDnsQuery("a".repeat(64) + ".com"))
+        assertEquals(null, PacketParser.buildDnsQuery("evil/host.com"))
+
+        assertTrue(PacketParser.isUsablePublicIpv4("104.16.248.249"))
+        assertTrue(PacketParser.isUsablePublicIpv4("1.1.1.1"))
+        assertFalse(PacketParser.isUsablePublicIpv4("0.0.0.0"))
+        assertFalse(PacketParser.isUsablePublicIpv4("127.0.0.1"))
+        assertFalse(PacketParser.isUsablePublicIpv4("10.0.0.1"))
+        assertFalse(PacketParser.isUsablePublicIpv4("169.254.1.1"))
+        assertFalse(PacketParser.isUsablePublicIpv4("172.16.0.1"))
+        assertFalse(PacketParser.isUsablePublicIpv4("192.168.1.1"))
+        assertFalse(PacketParser.isUsablePublicIpv4("198.18.0.15"))
+        assertFalse(PacketParser.isUsablePublicIpv4("198.19.255.1"))
+        assertFalse(PacketParser.isUsablePublicIpv4("224.0.0.1"))
+        assertFalse(PacketParser.isUsablePublicIpv4("dns.cloudflare.com"))
+    }
 }
