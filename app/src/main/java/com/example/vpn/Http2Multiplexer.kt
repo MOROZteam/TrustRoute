@@ -42,10 +42,16 @@ object Http2ConnectionPool {
         val ipv4Only: Boolean
     )
 
+    private data class RejectedAuthorityKey(
+        val poolKey: PoolKey,
+        val authority: String
+    )
+
     private val connections = ConcurrentHashMap<PoolKey, MutableList<Http2MultiplexedConnection>>()
     private val connectLocks = ConcurrentHashMap<PoolKey, Any>()
     private val nonH2Cache = ConcurrentHashMap<PoolKey, Long>()
     private val singleStreamOnlyCache = ConcurrentHashMap<PoolKey, Long>()
+    private val rejectedAuthorityCache = ConcurrentHashMap<RejectedAuthorityKey, Long>()
     private val poolLock = Any()
 
     private val idleScheduler = Executors.newSingleThreadScheduledExecutor { runnable ->
@@ -54,6 +60,8 @@ object Http2ConnectionPool {
 
     private const val NON_H2_CACHE_TTL_MS = 10 * 60 * 1000L
     private const val SINGLE_STREAM_CACHE_TTL_MS = 10 * 60 * 1000L
+    private const val REJECTED_AUTHORITY_TTL_MS = 5 * 60 * 1000L
+    private const val MAX_REJECTED_AUTHORITY_ENTRIES = 256
     private const val IDLE_CONNECTION_TIMEOUT_MS = 60_000L
     private const val MAX_CONNECTIONS_PER_KEY = 4
 
@@ -89,12 +97,16 @@ object Http2ConnectionPool {
         }
 
         // Fast path: reuse an existing healthy multiplexed h2 connection
+        val triedConns = HashSet<Http2MultiplexedConnection>(2)
         val existing = pickHealthyConnection(key)
         if (existing != null) {
             DevDiagnosticsLog.d("H2-POOL", "reuse scope=$scopeKey auth=$authority active=${existing.activeStreamCount}")
             try {
                 val stream = existing.openStream(authority, authHeader, paddingHeader, readTimeoutMs, isReused = true)
-                if (stream != null) return stream
+                if (stream != null) {
+                    clearAuthorityRejected(key, authority)
+                    return stream
+                }
             } catch (e: StreamRejectedOnReusedConnectionException) {
                 DevDiagnosticsLog.d("H2-POOL", "reused rejected auth=$authority refusedMux=${e.isRefusedMultiplex} err=${e.cause?.message ?: e.message}")
                 // Server rejected a multiplexed stream (>1): fall back cleanly for this endpoint
@@ -107,82 +119,120 @@ object Http2ConnectionPool {
                 if (e.shouldCloseConnection) {
                     removeConnection(key, existing)
                     runCatching { existing.close("reused stream unavailable: ${e.cause?.message ?: e.message}") }
+                } else if (e.isAuthorityRejectionCandidate && isAuthorityRejected(key, authority, System.currentTimeMillis())) {
+                    // Server already rejected this authority even on a brand-new HTTP/2 socket recently.
+                    // Avoid opening another redundant TLS socket and let caller fall back immediately.
+                    DevDiagnosticsLog.d("H2-POOL", "skip fresh socket for rejected auth=$authority")
+                    throw e.cause ?: IOException(e.message)
                 }
-                // Fall through and open a fresh connection once
             }
+            triedConns.add(existing)
         }
 
-        // Slow path: serialize new TLS + h2 socket creation per PoolKey to prevent thundering herd
-        // after GOAWAY or cold start; followers immediately multiplex onto the newly registered socket.
+        // Slow path: hold connectLock ONLY while picking an alternate connection or establishing
+        // a new TLS+h2 socket. Never await HTTP/2 HEADERS inside connectLock so waiting callers
+        // multiplex onto the newly created socket in parallel without head-of-line serialization.
         val connectLock = connectLocks.computeIfAbsent(key) { Any() }
-        val newConn: Http2MultiplexedConnection = synchronized(connectLock) {
-            val retryNow = System.currentTimeMillis()
-            nonH2Cache[key]?.let { expires ->
-                if (retryNow < expires) return null
-                nonH2Cache.remove(key)
-            }
-            singleStreamOnlyCache[key]?.let { expires ->
-                if (retryNow < expires) return null
-                singleStreamOnlyCache.remove(key)
+        for (attempt in 0 until 2) {
+            val (conn, isReusedConn) = synchronized(connectLock) {
+                val retryNow = System.currentTimeMillis()
+                nonH2Cache[key]?.let { expires ->
+                    if (retryNow < expires) return null
+                    nonH2Cache.remove(key)
+                }
+                singleStreamOnlyCache[key]?.let { expires ->
+                    if (retryNow < expires) return null
+                    singleStreamOnlyCache.remove(key)
+                }
+
+                val raced = pickHealthyConnection(key, exclude = triedConns)
+                if (raced != null) {
+                    raced to true
+                } else {
+                    DevDiagnosticsLog.d("H2-POOL", "new socket scope=$scopeKey host=${key.host}:${key.port} sni=${key.sni} auth=$authority")
+                    val sslSocket = socketOpener()
+                    val alpn = TlsAlpnCompat.getApplicationProtocol(sslSocket)
+                    DevDiagnosticsLog.d("H2-POOL", "tls ready host=${key.host}:${key.port} alpn=$alpn proto=${sslSocket.session?.protocol}")
+                    if (alpn != "h2") {
+                        nonH2Cache[key] = System.currentTimeMillis() + NON_H2_CACHE_TTL_MS
+                        throw NonH2NegotiatedException(sslSocket)
+                    }
+
+                    val created = try {
+                        Http2MultiplexedConnection(
+                            socket = sslSocket,
+                            onBecameIdle = { scheduleIdleClose(key, it) },
+                            onClosed = { removeConnection(key, it) }
+                        ).also { it.start() }
+                    } catch (e: Exception) {
+                        runCatching { sslSocket.close() }
+                        throw e
+                    }
+
+                    addConnection(key, created)
+                    created to false
+                }
             }
 
-            val raced = pickHealthyConnection(key)
-            if (raced != null) {
-                DevDiagnosticsLog.d("H2-POOL", "reuse-after-wait scope=$scopeKey auth=$authority active=${raced.activeStreamCount}")
+            if (isReusedConn) {
+                DevDiagnosticsLog.d("H2-POOL", "reuse-after-wait scope=$scopeKey auth=$authority active=${conn.activeStreamCount}")
                 try {
-                    val stream = raced.openStream(authority, authHeader, paddingHeader, readTimeoutMs, isReused = true)
-                    if (stream != null) return stream
+                    val stream = conn.openStream(authority, authHeader, paddingHeader, readTimeoutMs, isReused = true)
+                    if (stream != null) {
+                        clearAuthorityRejected(key, authority)
+                        return stream
+                    }
                 } catch (e: StreamRejectedOnReusedConnectionException) {
                     if (e.isRefusedMultiplex) {
                         singleStreamOnlyCache[key] = System.currentTimeMillis() + SINGLE_STREAM_CACHE_TTL_MS
                     }
                     throw e.cause ?: IOException(e.message)
                 } catch (e: ConnectionUnavailableException) {
+                    DevDiagnosticsLog.d("H2-POOL", "reuse-after-wait unavailable auth=$authority closeConn=${e.shouldCloseConnection} err=${e.cause?.message ?: e.message}")
                     if (e.shouldCloseConnection) {
-                        removeConnection(key, raced)
-                        runCatching { raced.close("reused stream unavailable: ${e.cause?.message ?: e.message}") }
+                        removeConnection(key, conn)
+                        runCatching { conn.close("reused stream unavailable: ${e.cause?.message ?: e.message}") }
+                    } else if (e.isAuthorityRejectionCandidate) {
+                        if (triedConns.isNotEmpty() || isAuthorityRejected(key, authority, System.currentTimeMillis())) {
+                            // Rejected on two distinct live connections (or already known rejected): do not open another TLS socket.
+                            markAuthorityRejected(key, authority)
+                            throw e.cause ?: IOException(e.message)
+                        }
                     }
+                } catch (e: Http2MultiplexedConnection.RstStreamException) {
+                    if (Http2MultiplexedConnection.isAuthorityRejectionRstCode(e.code)) {
+                        markAuthorityRejected(key, authority)
+                    }
+                    throw e
                 }
+                triedConns.add(conn)
+                continue
             }
 
-            DevDiagnosticsLog.d("H2-POOL", "new socket scope=$scopeKey host=${key.host}:${key.port} sni=${key.sni} auth=$authority")
-            val sslSocket = socketOpener()
-            val alpn = TlsAlpnCompat.getApplicationProtocol(sslSocket)
-            DevDiagnosticsLog.d("H2-POOL", "tls ready host=${key.host}:${key.port} alpn=$alpn proto=${sslSocket.session?.protocol}")
-            if (alpn != "h2") {
-                nonH2Cache[key] = System.currentTimeMillis() + NON_H2_CACHE_TTL_MS
-                throw NonH2NegotiatedException(sslSocket)
-            }
-
-            val created = try {
-                Http2MultiplexedConnection(
-                    socket = sslSocket,
-                    onBecameIdle = { scheduleIdleClose(key, it) },
-                    onClosed = { removeConnection(key, it) }
-                ).also { it.start() }
+            return try {
+                val stream = conn.openStream(authority, authHeader, paddingHeader, readTimeoutMs, isReused = false)
+                    ?: throw IOException("HTTP/2 connection closed before stream opened")
+                clearAuthorityRejected(key, authority)
+                stream
             } catch (e: Exception) {
-                runCatching { sslSocket.close() }
+                if (e is Http2MultiplexedConnection.RstStreamException &&
+                    Http2MultiplexedConnection.isAuthorityRejectionRstCode(e.code)
+                ) {
+                    markAuthorityRejected(key, authority)
+                    throw e
+                }
+                if (e is ConnectionUnavailableException) {
+                    removeConnection(key, conn)
+                    conn.close("new stream open failed: ${e.cause?.message ?: e.message}")
+                    throw e.cause ?: IOException("HTTP/2 stream open failed")
+                }
+                if (e is StreamRejectedOnReusedConnectionException) {
+                    throw e.cause ?: IOException(e.message)
+                }
                 throw e
             }
-
-            addConnection(key, created)
-            created
         }
-
-        return try {
-            newConn.openStream(authority, authHeader, paddingHeader, readTimeoutMs)
-                ?: throw IOException("HTTP/2 connection closed before stream opened")
-        } catch (e: Exception) {
-            if (e is ConnectionUnavailableException) {
-                removeConnection(key, newConn)
-                newConn.close("new stream open failed: ${e.cause?.message ?: e.message}")
-                throw e.cause ?: IOException("HTTP/2 stream open failed")
-            }
-            if (e is StreamRejectedOnReusedConnectionException) {
-                throw e.cause ?: IOException(e.message)
-            }
-            throw e
-        }
+        throw IOException("HTTP/2 connection closed before stream opened")
     }
 
     fun closeScope(scopeKey: String) {
@@ -199,11 +249,38 @@ object Http2ConnectionPool {
             connectLocks.keys.removeIf { it.scopeKey == scopeKey }
             nonH2Cache.keys.removeIf { it.scopeKey == scopeKey }
             singleStreamOnlyCache.keys.removeIf { it.scopeKey == scopeKey }
+            rejectedAuthorityCache.keys.removeIf { it.poolKey.scopeKey == scopeKey }
         }
         toClose.forEach { runCatching { it.close() } }
     }
 
-    private fun pickHealthyConnection(key: PoolKey): Http2MultiplexedConnection? {
+    private fun isAuthorityRejected(key: PoolKey, authority: String, now: Long): Boolean {
+        val rk = RejectedAuthorityKey(key, authority)
+        val expires = rejectedAuthorityCache[rk] ?: return false
+        if (now < expires) return true
+        rejectedAuthorityCache.remove(rk, expires)
+        return false
+    }
+
+    private fun markAuthorityRejected(key: PoolKey, authority: String) {
+        val now = System.currentTimeMillis()
+        if (rejectedAuthorityCache.size >= MAX_REJECTED_AUTHORITY_ENTRIES) {
+            rejectedAuthorityCache.entries.removeIf { it.value <= now }
+            if (rejectedAuthorityCache.size >= MAX_REJECTED_AUTHORITY_ENTRIES) {
+                rejectedAuthorityCache.clear()
+            }
+        }
+        rejectedAuthorityCache[RejectedAuthorityKey(key, authority)] = now + REJECTED_AUTHORITY_TTL_MS
+    }
+
+    private fun clearAuthorityRejected(key: PoolKey, authority: String) {
+        rejectedAuthorityCache.remove(RejectedAuthorityKey(key, authority))
+    }
+
+    private fun pickHealthyConnection(
+        key: PoolKey,
+        exclude: Set<Http2MultiplexedConnection> = emptySet()
+    ): Http2MultiplexedConnection? {
         synchronized(poolLock) {
             val list = connections[key] ?: return null
             val it = list.iterator()
@@ -213,6 +290,7 @@ object Http2ConnectionPool {
                     it.remove()
                     continue
                 }
+                if (c in exclude) continue
                 if (c.canAcceptNewStream()) {
                     c.cancelIdleClose()
                     return c
@@ -262,7 +340,8 @@ object Http2ConnectionPool {
     internal class NonH2NegotiatedException(val socket: SSLSocket) : Exception()
     internal class ConnectionUnavailableException(
         cause: Throwable? = null,
-        val shouldCloseConnection: Boolean = true
+        val shouldCloseConnection: Boolean = true,
+        val isAuthorityRejectionCandidate: Boolean = false
     ) : Exception(cause)
     internal class StreamRejectedOnReusedConnectionException(
         val isRefusedMultiplex: Boolean,
@@ -422,7 +501,7 @@ internal class Http2MultiplexedConnection(
             if (e is Http2ConnectionPool.ConnectionUnavailableException) throw e
             val isRefused = e is RstStreamException && (e.code == ERR_REFUSED_STREAM || e.code == ERR_ENHANCE_YOUR_CALM)
             val isRetryableReusedReset = isReused && sId > 1 && e is RstStreamException &&
-                (e.code == ERR_NO_ERROR || e.code == ERR_INTERNAL_ERROR || e.code == ERR_CANCEL)
+                isAuthorityRejectionRstCode(e.code)
             val isConnClosedOnReused = isReused && sId > 1 && (closed.get() || draining.get() || e.message?.contains("HTTP/2 connection closed") == true)
             if (isReused && sId > 1 && (e is java.net.SocketTimeoutException || isConnClosedOnReused)) {
                 // Dead/dropped/server-closed reused connection: evict and transparently retry on a fresh socket
@@ -430,8 +509,12 @@ internal class Http2MultiplexedConnection(
             }
             if (isRetryableReusedReset) {
                 // Endpoint closed/rejected the stream on a reused connection before headers:
-                // retry once on a fresh HTTP/2 socket without disrupting other active streams.
-                throw Http2ConnectionPool.ConnectionUnavailableException(e, shouldCloseConnection = false)
+                // allow pool to probe another socket once (unless this authority was already rejected).
+                throw Http2ConnectionPool.ConnectionUnavailableException(
+                    cause = e,
+                    shouldCloseConnection = false,
+                    isAuthorityRejectionCandidate = true
+                )
             }
             if (sId > 1 && isRefused) {
                 // Per RFC 7540 §8.1.4 REFUSED_STREAM means the server did not process the stream;
@@ -1045,6 +1128,9 @@ internal class Http2MultiplexedConnection(
         private const val ERR_REFUSED_STREAM = 7
         private const val ERR_CANCEL = 8
         private const val ERR_ENHANCE_YOUR_CALM = 11
+
+        internal fun isAuthorityRejectionRstCode(code: Int): Boolean =
+            code == ERR_NO_ERROR || code == ERR_INTERNAL_ERROR || code == ERR_CANCEL
 
         private fun stripPadding(payload: ByteArray, flags: Int): ByteArray {
             if ((flags and FLAG_PADDED) == 0 || payload.isEmpty()) return payload

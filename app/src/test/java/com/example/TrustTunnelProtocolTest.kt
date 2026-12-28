@@ -1759,4 +1759,297 @@ class TrustTunnelProtocolTest {
             handlerThread.join(1_000)
         }
     }
+
+    class LoopbackH2SslSocket(private val delegate: java.net.Socket) : javax.net.ssl.SSLSocket() {
+        override fun getApplicationProtocol(): String = "h2"
+        override fun getInputStream(): java.io.InputStream = delegate.getInputStream()
+        override fun getOutputStream(): java.io.OutputStream = delegate.getOutputStream()
+        override fun close() = delegate.close()
+        override fun isClosed(): Boolean = delegate.isClosed
+        override fun setSoTimeout(timeout: Int) { delegate.soTimeout = timeout }
+        override fun getSoTimeout(): Int = delegate.soTimeout
+        override fun getSupportedCipherSuites(): Array<String> = emptyArray()
+        override fun getEnabledCipherSuites(): Array<String> = emptyArray()
+        override fun setEnabledCipherSuites(suites: Array<out String>?) {}
+        override fun getSupportedProtocols(): Array<String> = emptyArray()
+        override fun getEnabledProtocols(): Array<String> = emptyArray()
+        override fun setEnabledProtocols(protocols: Array<out String>?) {}
+        override fun getSession(): javax.net.ssl.SSLSession? = null
+        override fun addHandshakeCompletedListener(listener: javax.net.ssl.HandshakeCompletedListener?) {}
+        override fun removeHandshakeCompletedListener(listener: javax.net.ssl.HandshakeCompletedListener?) {}
+        override fun startHandshake() {}
+        override fun setUseClientMode(mode: Boolean) {}
+        override fun getUseClientMode(): Boolean = true
+        override fun setNeedClientAuth(need: Boolean) {}
+        override fun getNeedClientAuth(): Boolean = false
+        override fun setWantClientAuth(want: Boolean) {}
+        override fun getWantClientAuth(): Boolean = false
+        override fun setEnableSessionCreation(flag: Boolean) {}
+        override fun getEnableSessionCreation(): Boolean = true
+    }
+
+    @Test(timeout = 10_000)
+    fun http2PoolMultiplexesWaitingCallersInParallelWithoutSerializingOnConnectLock() {
+        val scopeKey = "test-pool-parallel-${System.nanoTime()}"
+        val server = java.net.ServerSocket(0)
+        val socketOpens = java.util.concurrent.atomic.AtomicInteger(0)
+        val running = java.util.concurrent.atomic.AtomicBoolean(true)
+        val scheduler = java.util.concurrent.Executors.newScheduledThreadPool(2)
+
+        val acceptThread = Thread {
+            while (running.get() && !server.isClosed) {
+                val sock = try {
+                    server.accept()
+                } catch (_: Exception) {
+                    break
+                }
+                Thread {
+                    sock.use { s ->
+                        val ins = DataInputStream(s.getInputStream())
+                        val outs = s.getOutputStream()
+                        val outLock = Any()
+
+                        fun writeFrame(type: Int, flags: Int, sid: Int, payload: ByteArray) {
+                            val hdr = byteArrayOf(
+                                ((payload.size ushr 16) and 0xFF).toByte(),
+                                ((payload.size ushr 8) and 0xFF).toByte(),
+                                (payload.size and 0xFF).toByte(),
+                                type.toByte(),
+                                flags.toByte(),
+                                ((sid ushr 24) and 0x7F).toByte(),
+                                ((sid ushr 16) and 0xFF).toByte(),
+                                ((sid ushr 8) and 0xFF).toByte(),
+                                (sid and 0xFF).toByte()
+                            )
+                            synchronized(outLock) {
+                                outs.write(hdr)
+                                if (payload.isNotEmpty()) outs.write(payload)
+                                outs.flush()
+                            }
+                        }
+
+                        try {
+                            ins.readFully(ByteArray(24))
+                            writeFrame(0x4, 0x0, 0, ByteArray(0))
+                            val hdr = ByteArray(9)
+                            while (running.get()) {
+                                ins.readFully(hdr)
+                                val len = ((hdr[0].toInt() and 0xFF) shl 16) or ((hdr[1].toInt() and 0xFF) shl 8) or (hdr[2].toInt() and 0xFF)
+                                val type = hdr[3].toInt() and 0xFF
+                                val flags = hdr[4].toInt() and 0xFF
+                                val sid = ((hdr[5].toInt() and 0x7F) shl 24) or ((hdr[6].toInt() and 0xFF) shl 16) or ((hdr[7].toInt() and 0xFF) shl 8) or (hdr[8].toInt() and 0xFF)
+                                if (len > 0) ins.readFully(ByteArray(len))
+                                when (type) {
+                                    0x4 -> if ((flags and 0x1) == 0) writeFrame(0x4, 0x1, 0, ByteArray(0))
+                                    0x1 -> {
+                                        // Simulate 220ms server RTT concurrently per stream
+                                        scheduler.schedule({
+                                            runCatching { writeFrame(0x1, 0x4, sid, byteArrayOf(0x88.toByte())) }
+                                        }, 220L, java.util.concurrent.TimeUnit.MILLISECONDS)
+                                    }
+                                }
+                            }
+                        } catch (_: Exception) {
+                            // Socket closed
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val profile = TrustTunnelProfile(
+            name = "PoolParallel",
+            hostname = "pool.example.com",
+            address = "127.0.0.1:${server.localPort}",
+            port = server.localPort
+        )
+        try {
+            val callers = 6
+            val startGate = java.util.concurrent.CountDownLatch(1)
+            val doneGate = java.util.concurrent.CountDownLatch(callers)
+            val failures = java.util.Collections.synchronizedList(ArrayList<Throwable>())
+            val opened = java.util.Collections.synchronizedList(ArrayList<com.example.vpn.TunnelStream>())
+
+            repeat(callers) { idx ->
+                Thread {
+                    try {
+                        startGate.await()
+                        val st = com.example.vpn.Http2ConnectionPool.openConnectStream(
+                            scopeKey = scopeKey,
+                            profile = profile,
+                            authority = "s$idx.example.com:443",
+                            authHeader = null,
+                            paddingHeader = null,
+                            protectSocket = null,
+                            ipv4Only = true,
+                            readTimeoutMs = 5_000,
+                            socketOpener = {
+                                socketOpens.incrementAndGet()
+                                Thread.sleep(60L) // Simulate TLS handshake so followers queue on connectLock
+                                LoopbackH2SslSocket(java.net.Socket("127.0.0.1", server.localPort))
+                            }
+                        )
+                        assertNotNull(st)
+                        opened.add(st!!)
+                    } catch (t: Throwable) {
+                        failures.add(t)
+                    } finally {
+                        doneGate.countDown()
+                    }
+                }.start()
+            }
+
+            val startNs = System.nanoTime()
+            startGate.countDown()
+            assertTrue("Timed out waiting for parallel callers", doneGate.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+
+            assertTrue("Expected no failures, got: $failures", failures.isEmpty())
+            assertEquals("Expected all callers to share 1 TLS socket", 1, socketOpens.get())
+            assertEquals(callers, opened.size)
+            // Serialized openStream inside connectLock would take 60 + 6*220 = 1380ms+; parallel takes ~280ms
+            assertTrue("Waiting callers appear serialized on connectLock (elapsed=${elapsedMs}ms)", elapsedMs < 950L)
+            opened.forEach { it.close() }
+        } finally {
+            running.set(false)
+            com.example.vpn.Http2ConnectionPool.closeScope(scopeKey)
+            server.close()
+            scheduler.shutdownNow()
+            acceptThread.join(1_000)
+        }
+    }
+
+    @Test(timeout = 10_000)
+    fun http2PoolSkipsDuplicateSameConnRetryAndCachesServerRejectedAuthority() {
+        val scopeKey = "test-pool-reject-${System.nanoTime()}"
+        val server = java.net.ServerSocket(0)
+        val socketOpens = java.util.concurrent.atomic.AtomicInteger(0)
+        val blockedHeadersSeen = java.util.concurrent.atomic.AtomicInteger(0)
+        val running = java.util.concurrent.atomic.AtomicBoolean(true)
+
+        val acceptThread = Thread {
+            while (running.get() && !server.isClosed) {
+                val sock = try {
+                    server.accept()
+                } catch (_: Exception) {
+                    break
+                }
+                Thread {
+                    sock.use { s ->
+                        val ins = DataInputStream(s.getInputStream())
+                        val outs = s.getOutputStream()
+                        val outLock = Any()
+
+                        fun writeFrame(type: Int, flags: Int, sid: Int, payload: ByteArray) {
+                            val hdr = byteArrayOf(
+                                ((payload.size ushr 16) and 0xFF).toByte(),
+                                ((payload.size ushr 8) and 0xFF).toByte(),
+                                (payload.size and 0xFF).toByte(),
+                                type.toByte(),
+                                flags.toByte(),
+                                ((sid ushr 24) and 0x7F).toByte(),
+                                ((sid ushr 16) and 0xFF).toByte(),
+                                ((sid ushr 8) and 0xFF).toByte(),
+                                (sid and 0xFF).toByte()
+                            )
+                            synchronized(outLock) {
+                                outs.write(hdr)
+                                if (payload.isNotEmpty()) outs.write(payload)
+                                outs.flush()
+                            }
+                        }
+
+                        try {
+                            ins.readFully(ByteArray(24))
+                            writeFrame(0x4, 0x0, 0, ByteArray(0))
+                            val hdr = ByteArray(9)
+                            while (running.get()) {
+                                ins.readFully(hdr)
+                                val len = ((hdr[0].toInt() and 0xFF) shl 16) or ((hdr[1].toInt() and 0xFF) shl 8) or (hdr[2].toInt() and 0xFF)
+                                val type = hdr[3].toInt() and 0xFF
+                                val flags = hdr[4].toInt() and 0xFF
+                                val sid = ((hdr[5].toInt() and 0x7F) shl 24) or ((hdr[6].toInt() and 0xFF) shl 16) or ((hdr[7].toInt() and 0xFF) shl 8) or (hdr[8].toInt() and 0xFF)
+                                val payload = ByteArray(len).also { if (len > 0) ins.readFully(it) }
+                                when (type) {
+                                    0x4 -> if ((flags and 0x1) == 0) writeFrame(0x4, 0x1, 0, ByteArray(0))
+                                    0x1 -> {
+                                        val ascii = String(payload, Charsets.ISO_8859_1)
+                                        if (ascii.contains("blocked.telemetry.example:443")) {
+                                            blockedHeadersSeen.incrementAndGet()
+                                            writeFrame(0x3, 0x0, sid, byteArrayOf(0, 0, 0, 0)) // RST_STREAM NO_ERROR
+                                        } else {
+                                            writeFrame(0x1, 0x4, sid, byteArrayOf(0x88.toByte())) // :status 200
+                                        }
+                                    }
+                                }
+                            }
+                        } catch (_: Exception) {
+                            // Socket closed
+                        }
+                    }
+                }.apply { isDaemon = true; start() }
+            }
+        }.apply { isDaemon = true; start() }
+
+        val profile = TrustTunnelProfile(
+            name = "PoolReject",
+            hostname = "pool-reject.example.com",
+            address = "127.0.0.1:${server.localPort}",
+            port = server.localPort
+        )
+        fun open(auth: String) = com.example.vpn.Http2ConnectionPool.openConnectStream(
+            scopeKey = scopeKey,
+            profile = profile,
+            authority = auth,
+            authHeader = null,
+            paddingHeader = null,
+            protectSocket = null,
+            ipv4Only = true,
+            readTimeoutMs = 5_000,
+            socketOpener = {
+                socketOpens.incrementAndGet()
+                LoopbackH2SslSocket(java.net.Socket("127.0.0.1", server.localPort))
+            }
+        )
+
+        try {
+            val good1 = open("good.example:443")!!
+            assertEquals(1, socketOpens.get())
+
+            // First rejected request probes existing socket once + 1 fresh socket (NO duplicate retry on existing!)
+            var firstErr: Exception? = null
+            try {
+                open("blocked.telemetry.example:443")
+            } catch (e: Exception) {
+                firstErr = e
+            }
+            assertNotNull("Expected RST_STREAM failure", firstErr)
+            assertEquals("Expected exactly 2 sockets total (initial + 1 fresh probe)", 2, socketOpens.get())
+            assertEquals("Expected 2 HEADERS frames (no duplicate retry on same socket)", 2, blockedHeadersSeen.get())
+
+            // Subsequent rejected requests must NOT open new TLS sockets
+            repeat(3) {
+                var err: Exception? = null
+                try {
+                    open("blocked.telemetry.example:443")
+                } catch (e: Exception) {
+                    err = e
+                }
+                assertNotNull(err)
+            }
+            assertEquals("Rejected authority cache must prevent additional TLS sockets", 2, socketOpens.get())
+            assertEquals("Each cached rejection should only try once on existing socket", 5, blockedHeadersSeen.get())
+
+            // Healthy domains keep working seamlessly on pooled sockets
+            val good2 = open("good.example:443")!!
+            assertEquals(2, socketOpens.get())
+            good1.close()
+            good2.close()
+        } finally {
+            running.set(false)
+            com.example.vpn.Http2ConnectionPool.closeScope(scopeKey)
+            server.close()
+            acceptThread.join(1_000)
+        }
+    }
 }

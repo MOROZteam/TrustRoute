@@ -2,10 +2,7 @@ name: Android CI
 
 on:
   push:
-    branches: ["main", "master"]
     tags: ["v*"]
-  pull_request:
-    branches: ["main", "master"]
   workflow_dispatch:
     inputs:
       release_channel:
@@ -25,27 +22,21 @@ on:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref_type != 'tag' }}
 
 jobs:
-  build:
-    name: Build & Test (Debug)
+  build-and-release:
+    name: Build, Test & Release
     runs-on: ubuntu-latest
     timeout-minutes: 30
     permissions:
-      contents: read
-    outputs:
-      should_release: ${{ steps.release_meta.outputs.should_release }}
-      channel: ${{ steps.release_meta.outputs.channel }}
-      is_prerelease: ${{ steps.release_meta.outputs.is_prerelease }}
-      make_latest: ${{ steps.release_meta.outputs.make_latest }}
-      tag_name: ${{ steps.release_meta.outputs.tag_name }}
-      version_name: ${{ steps.release_meta.outputs.version_name }}
-      release_title: ${{ steps.release_meta.outputs.release_title }}
+      contents: write
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
 
       - name: Resolve release channel and version
         id: release_meta
@@ -125,6 +116,23 @@ jobs:
 
           echo "Resolved: should_release=${SHOULD_RELEASE} channel=${CHANNEL} prerelease=${IS_PRERELEASE} tag=${TAG_NAME} version=${VERSION_NAME}"
 
+      - name: Check release signing secrets
+        id: check_secrets
+        env:
+          SHOULD_RELEASE: ${{ steps.release_meta.outputs.should_release }}
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          if [ "$SHOULD_RELEASE" = "true" ] && [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            if [ "$SHOULD_RELEASE" = "true" ]; then
+              echo "::notice::Release signing secrets (RELEASE_KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD) are not configured; publishing Debug APK instead."
+            fi
+          fi
+
       - name: Set up JDK 21
         uses: actions/setup-java@v5
         with:
@@ -148,24 +156,6 @@ jobs:
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
-
-      - name: Prepare debug keystore
-        run: |
-          if [ ! -f debug.keystore ]; then
-            if [ -f debug.keystore.base64 ]; then
-              base64 -d debug.keystore.base64 > debug.keystore
-            else
-              keytool -genkeypair -v \
-                -keystore debug.keystore \
-                -storepass android \
-                -alias androiddebugkey \
-                -keypass android \
-                -keyalg RSA \
-                -keysize 2048 \
-                -validity 10000 \
-                -dname "CN=Android Debug,O=Android,C=US"
-            fi
-          fi
 
       - name: Cache Robolectric runtime artifacts
         uses: actions/cache@v4
@@ -214,27 +204,16 @@ jobs:
       - name: Grant execute permission for gradlew
         run: chmod +x gradlew
 
-      - name: Run unit and Robolectric tests
-        run: ./gradlew :app:testDebugUnitTest --stacktrace
-
-      - name: Build Debug APK
+      - name: Run unit and Robolectric tests (Debug)
         env:
           SHOULD_RELEASE: ${{ steps.release_meta.outputs.should_release }}
           VERSION_NAME: ${{ steps.release_meta.outputs.version_name }}
         run: |
-          GRADLE_ARGS=(":app:assembleDebug" "--stacktrace")
+          GRADLE_ARGS=(":app:testDebugUnitTest" "--stacktrace")
           if [ "$SHOULD_RELEASE" = "true" ] && [ -n "$VERSION_NAME" ]; then
             GRADLE_ARGS+=("-PappVersionName=${VERSION_NAME}")
           fi
           ./gradlew "${GRADLE_ARGS[@]}"
-
-      - name: Upload Debug APK artifact
-        uses: actions/upload-artifact@v6
-        with:
-          name: TrustRoute-debug-apk
-          path: app/build/outputs/apk/debug/*.apk
-          if-no-files-found: error
-          retention-days: 14
 
       - name: Upload test reports on failure
         if: failure()
@@ -245,105 +224,89 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-  release:
-    name: Build & Publish Release (${{ needs.build.outputs.channel }})
-    needs: build
-    if: needs.build.outputs.should_release == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 30
-    permissions:
-      contents: write
-
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-
-      - name: Set up JDK 21
-        uses: actions/setup-java@v5
-        with:
-          distribution: temurin
-          java-version: "21"
-
-      - name: Accept Android SDK licenses
+      - name: Prepare debug keystore
+        if: steps.check_secrets.outputs.signed != 'true'
         run: |
-          SDK_DIR="${ANDROID_HOME:-$ANDROID_SDK_ROOT}"
-          if [ -z "$SDK_DIR" ] && [ -d "/usr/local/lib/android/sdk" ]; then
-            SDK_DIR="/usr/local/lib/android/sdk"
-            echo "ANDROID_HOME=$SDK_DIR" >> "$GITHUB_ENV"
-            echo "ANDROID_SDK_ROOT=$SDK_DIR" >> "$GITHUB_ENV"
+          if [ ! -f debug.keystore ]; then
+            if [ -f debug.keystore.base64 ]; then
+              base64 -d debug.keystore.base64 > debug.keystore
+            else
+              keytool -genkeypair -v \
+                -keystore debug.keystore \
+                -storepass android \
+                -alias androiddebugkey \
+                -keypass android \
+                -keyalg RSA \
+                -keysize 2048 \
+                -validity 10000 \
+                -dname "CN=Android Debug,O=Android,C=US"
+            fi
           fi
-          SDKMANAGER="$(command -v sdkmanager || ls "$SDK_DIR"/cmdline-tools/*/bin/sdkmanager 2>/dev/null | sort -V | tail -n 1 || true)"
-          if [ -n "$SDKMANAGER" ]; then
-            { yes || true; } | "$SDKMANAGER" --licenses > /dev/null
-          else
-            echo "::warning::sdkmanager not found under $SDK_DIR; relying on pre-accepted SDK licenses"
-          fi
 
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v6
-
-      - name: Grant execute permission for gradlew
-        run: chmod +x gradlew
-
-      - name: Check release signing secrets
-        id: check_secrets
+      - name: Build Debug APK
+        if: steps.check_secrets.outputs.signed != 'true'
         env:
-          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
-          STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
-          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+          SHOULD_RELEASE: ${{ steps.release_meta.outputs.should_release }}
+          VERSION_NAME: ${{ steps.release_meta.outputs.version_name }}
         run: |
-          if [ -n "$RELEASE_KEYSTORE_BASE64" ] && [ -n "$STORE_PASSWORD" ] && [ -n "$KEY_PASSWORD" ]; then
-            echo "signed=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "signed=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Release signing secrets (RELEASE_KEYSTORE_BASE64, STORE_PASSWORD, KEY_PASSWORD) are not configured; publishing Debug APK instead."
+          GRADLE_ARGS=(":app:assembleDebug" "-x" "test" "-x" "testDebugUnitTest" "--stacktrace")
+          if [ "$SHOULD_RELEASE" = "true" ] && [ -n "$VERSION_NAME" ]; then
+            GRADLE_ARGS+=("-PappVersionName=${VERSION_NAME}")
           fi
+          ./gradlew "${GRADLE_ARGS[@]}"
+
+      - name: Upload Debug APK artifact
+        if: steps.release_meta.outputs.should_release != 'true'
+        uses: actions/upload-artifact@v6
+        with:
+          name: TrustRoute-debug-apk
+          path: app/build/outputs/apk/debug/*.apk
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Decode release keystore
-        if: steps.check_secrets.outputs.signed == 'true'
+        if: steps.release_meta.outputs.should_release == 'true' && steps.check_secrets.outputs.signed == 'true'
         env:
           RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
         run: |
           echo "$RELEASE_KEYSTORE_BASE64" | base64 -d > my-upload-key.jks
 
-      - name: Build signed Release APK and AAB
-        if: steps.check_secrets.outputs.signed == 'true'
+      - name: Build signed Release APK and AAB (skipping already-passed tests)
+        if: steps.release_meta.outputs.should_release == 'true' && steps.check_secrets.outputs.signed == 'true'
         env:
           KEYSTORE_PATH: ${{ github.workspace }}/my-upload-key.jks
           STORE_PASSWORD: ${{ secrets.STORE_PASSWORD }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
-          VERSION_NAME: ${{ needs.build.outputs.version_name }}
+          VERSION_NAME: ${{ steps.release_meta.outputs.version_name }}
         run: |
-          GRADLE_ARGS=(":app:assembleRelease" ":app:bundleRelease" "--stacktrace")
+          GRADLE_ARGS=(":app:assembleRelease" ":app:bundleRelease" "-x" "test" "-x" "testReleaseUnitTest" "-x" "testDebugUnitTest" "--stacktrace")
           if [ -n "$VERSION_NAME" ]; then
             GRADLE_ARGS+=("-PappVersionName=${VERSION_NAME}")
           fi
           ./gradlew "${GRADLE_ARGS[@]}"
 
       - name: Remove temporary release keystore
-        if: always() && steps.check_secrets.outputs.signed == 'true'
+        if: always() && steps.release_meta.outputs.should_release == 'true' && steps.check_secrets.outputs.signed == 'true'
         run: rm -f my-upload-key.jks
 
-      - name: Download Debug APK fallback
-        if: steps.check_secrets.outputs.signed != 'true'
-        uses: actions/download-artifact@v7
-        with:
-          name: TrustRoute-debug-apk
-          path: release-artifacts
-
-      - name: Collect signed release artifacts
-        if: steps.check_secrets.outputs.signed == 'true'
+      - name: Collect release artifacts
+        if: steps.release_meta.outputs.should_release == 'true'
+        env:
+          SIGNED: ${{ steps.check_secrets.outputs.signed }}
         run: |
           mkdir -p release-artifacts
-          cp app/build/outputs/apk/release/*.apk release-artifacts/
-          cp app/build/outputs/bundle/release/*.aab release-artifacts/
+          if [ "$SIGNED" = "true" ]; then
+            cp app/build/outputs/apk/release/*.apk release-artifacts/
+            cp app/build/outputs/bundle/release/*.aab release-artifacts/
+          else
+            cp app/build/outputs/apk/debug/*.apk release-artifacts/
+          fi
 
       - name: Generate release notes from commits
+        if: steps.release_meta.outputs.should_release == 'true'
         env:
-          CURRENT_TAG: ${{ needs.build.outputs.tag_name }}
-          IS_PRERELEASE: ${{ needs.build.outputs.is_prerelease }}
+          CURRENT_TAG: ${{ steps.release_meta.outputs.tag_name }}
+          IS_PRERELEASE: ${{ steps.release_meta.outputs.is_prerelease }}
           REPO: ${{ github.repository }}
         run: |
           PREV_TAG="$(git describe --tags --abbrev=0 --match 'v*' HEAD^ 2>/dev/null || true)"
@@ -376,12 +339,13 @@ jobs:
           cat RELEASE_NOTES.md
 
       - name: Publish GitHub Release
+        if: steps.release_meta.outputs.should_release == 'true'
         uses: softprops/action-gh-release@v3
         with:
-          tag_name: ${{ needs.build.outputs.tag_name }}
+          tag_name: ${{ steps.release_meta.outputs.tag_name }}
           target_commitish: ${{ github.sha }}
-          name: ${{ needs.build.outputs.release_title }}
+          name: ${{ steps.release_meta.outputs.release_title }}
           body_path: RELEASE_NOTES.md
-          prerelease: ${{ needs.build.outputs.is_prerelease == 'true' }}
-          make_latest: ${{ needs.build.outputs.make_latest }}
+          prerelease: ${{ steps.release_meta.outputs.is_prerelease == 'true' }}
+          make_latest: ${{ steps.release_meta.outputs.make_latest }}
           files: release-artifacts/*

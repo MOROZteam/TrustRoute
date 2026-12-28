@@ -779,12 +779,17 @@ class LocalProxyService : Service() {
             val cached = domainIpv4RetryCache[cacheKey]
             if (cached != null) {
                 if (cached.expiresAtMs > System.currentTimeMillis() && cached.ipv4 != null) {
-                    DevDiagnosticsLog.d("PROXY", "retry-cache hit $primaryHost:$dstPort -> ${cached.ipv4}")
+                    val preferredIp = if (secondaryHost != primaryHost && PacketParser.isUsablePublicIpv4(secondaryHost)) {
+                        secondaryHost
+                    } else {
+                        cached.ipv4
+                    }
+                    DevDiagnosticsLog.d("PROXY", "retry-cache hit $primaryHost:$dstPort -> $preferredIp")
                     try {
-                        val stream = TrustTunnelProtocolClient.openTcpTunnel(profile, cached.ipv4, dstPort, ipv4Only = disableIpv6)
+                        val stream = TrustTunnelProtocolClient.openTcpTunnel(profile, preferredIp, dstPort, ipv4Only = disableIpv6)
                         return stream to true
                     } catch (cachedErr: Exception) {
-                        DevDiagnosticsLog.d("PROXY", "retry-cache fail $primaryHost -> ${cached.ipv4}: ${cachedErr.message}")
+                        DevDiagnosticsLog.d("PROXY", "retry-cache fail $primaryHost -> $preferredIp: ${cachedErr.message}")
                         if (!TrustTunnelProtocolClient.isRetryableConnectError(cachedErr)) throw cachedErr
                         domainIpv4RetryCache.remove(cacheKey, cached)
                     }
@@ -807,7 +812,11 @@ class LocalProxyService : Service() {
         if (secondaryHost != primaryHost) {
             DevDiagnosticsLog.d("PROXY", "retry alt $primaryHost -> $secondaryHost:$dstPort")
             val stream = TrustTunnelProtocolClient.openTcpTunnel(profile, secondaryHost, dstPort, ipv4Only = disableIpv6)
-            return stream to (IpParser.parseIpBytes(secondaryHost) != null)
+            val secondaryIsIp = IpParser.parseIpBytes(secondaryHost) != null
+            if (isDomainPrimary && PacketParser.isUsablePublicIpv4(secondaryHost)) {
+                cacheDomainIpv4Fallback(cacheKey, secondaryHost, ALT_IP_FALLBACK_CACHE_TTL_MS)
+            }
+            return stream to secondaryIsIp
         }
 
         if (!isDomainPrimary) throw firstErr
@@ -1266,6 +1275,7 @@ class LocalProxyService : Service() {
         private const val MAX_FALLBACK_IPV4_ATTEMPTS = 2
         private const val MAX_FALLBACK_CACHE_ENTRIES = 256
         private const val NEGATIVE_FALLBACK_CACHE_TTL_MS = 20_000L
+        private const val ALT_IP_FALLBACK_CACHE_TTL_MS = 120_000L
         private val EMPTY_BYTES = ByteArray(0)
         private val HTTP_200_ESTABLISHED = "HTTP/1.1 200 Connection Established\r\n\r\n".toByteArray(StandardCharsets.ISO_8859_1)
         private val HTTP_403_FORBIDDEN = "HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray(StandardCharsets.ISO_8859_1)
