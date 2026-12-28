@@ -249,7 +249,7 @@ jobs:
           SHOULD_RELEASE: ${{ steps.release_meta.outputs.should_release }}
           VERSION_NAME: ${{ steps.release_meta.outputs.version_name }}
         run: |
-          GRADLE_ARGS=(":app:assembleDebug" "-x" "test" "-x" "testDebugUnitTest" "--stacktrace")
+          GRADLE_ARGS=(":app:assembleDebug" "--stacktrace")
           if [ "$SHOULD_RELEASE" = "true" ] && [ -n "$VERSION_NAME" ]; then
             GRADLE_ARGS+=("-PappVersionName=${VERSION_NAME}")
           fi
@@ -279,7 +279,7 @@ jobs:
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
           VERSION_NAME: ${{ steps.release_meta.outputs.version_name }}
         run: |
-          GRADLE_ARGS=(":app:assembleRelease" ":app:bundleRelease" "-x" "test" "-x" "testReleaseUnitTest" "-x" "testDebugUnitTest" "--stacktrace")
+          GRADLE_ARGS=(":app:assembleRelease" ":app:bundleRelease" "--stacktrace")
           if [ -n "$VERSION_NAME" ]; then
             GRADLE_ARGS+=("-PappVersionName=${VERSION_NAME}")
           fi
